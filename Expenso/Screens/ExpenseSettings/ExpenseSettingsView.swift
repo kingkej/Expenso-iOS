@@ -31,7 +31,7 @@ struct ExpenseSettingsView: View {
                     Button { sheet = .accent } label: {
                         ExpenseValueRow(title: "Accent Color") { Text(AppAccent.resolve(accentSelection).title) }
                     }
-                    Toggle("Motion Reflections", systemImage: "sparkle", isOn: $motionReflections)
+                    Toggle("Motion Reflections", systemImage: "sun.max", isOn: $motionReflections)
                 } header: {
                     Text("Appearance")
                 } footer: {
@@ -91,7 +91,7 @@ struct ExpenseSettingsView: View {
 
                 Section("AI") {
                     Button("AI Provider", systemImage: "cpu") { sheet = .ai }
-                    Button("AI Spending Types", systemImage: "sparkles") { sheet = .classification }
+                    Button("AI Spending Types", systemImage: "tag") { sheet = .classification }
                 }
 
                 Section {

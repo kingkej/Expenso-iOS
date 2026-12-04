@@ -1,15 +1,22 @@
 import SwiftUI
 
 struct AISettingsView: View {
+    private enum ModelPickerKind: String, Identifiable {
+        case chat, image
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var settings = OpenRouterSettings.shared
     @State private var key = ""
     @State private var selectedModel: String
+    @State private var selectedImageModel: String
     @State private var consent: Bool
     @State private var provider: OpenRouterSettings.Provider
     @State private var models: [OpenRouterModel] = []
+    @State private var imageModels: [OpenRouterModel] = []
     @State private var loadingModels = false
-    @State private var showModels = false
+    @State private var activeModelPicker: ModelPickerKind?
     @State private var showAdvanced = false
     @State private var error: String?
     @State private var catalogueError: String?
@@ -17,19 +24,33 @@ struct AISettingsView: View {
 
     init() {
         selectedModel = OpenRouterSettings.shared.modelID
+        selectedImageModel = OpenRouterSettings.shared.imageModelID
         consent = OpenRouterSettings.shared.allowsRemoteData && OpenRouterSettings.shared.allowsLedgerExploration
         provider = OpenRouterSettings.shared.provider
     }
 
     private let recommendedIDs = [OpenRouterClient.defaultModelID,
-        "openai/gpt-4.1-mini", "openai/gpt-4.1-nano", "google/gemini-2.5-flash",
-        "anthropic/claude-haiku-4.5", "deepseek/deepseek-chat-v3.1"]
+        "openai/gpt-4.1-mini", "openai/gpt-4.1-nano", "google/gemini-3-flash-preview",
+        "google/gemini-3.1-flash-lite-preview", "anthropic/claude-haiku-4.5", "deepseek/deepseek-chat-v3.1"]
+
+    private let recommendedImageIDs = [OpenRouterClient.defaultImageModelID,
+        "google/gemini-3.1-flash-lite-preview", "openai/gpt-4.1-mini",
+        "openai/gpt-4.1-nano", "openai/gpt-5-mini", "anthropic/claude-haiku-4.5"]
 
     private var menuModels: [OpenRouterModel] {
-        models.filter { recommendedIDs.contains($0.id) || $0.id == selectedModel }
+        filteredMenuModels(from: models, recommended: recommendedIDs, selected: selectedModel, defaultID: OpenRouterClient.defaultModelID)
+    }
+
+    private var menuImageModels: [OpenRouterModel] {
+        filteredMenuModels(from: imageModels, recommended: recommendedImageIDs, selected: selectedImageModel, defaultID: OpenRouterClient.defaultImageModelID)
+    }
+
+    private func filteredMenuModels(from catalog: [OpenRouterModel], recommended: [String],
+                                    selected: String, defaultID: String) -> [OpenRouterModel] {
+        catalog.filter { recommended.contains($0.id) || $0.id == selected }
             .sorted { first, second in
-                if first.id == OpenRouterClient.defaultModelID { return true }
-                if second.id == OpenRouterClient.defaultModelID { return false }
+                if first.id == defaultID { return true }
+                if second.id == defaultID { return false }
                 return first.name.localizedStandardCompare(second.name) == .orderedAscending
             }
     }
@@ -101,17 +122,33 @@ struct AISettingsView: View {
                             if let selected = models.first(where: { $0.id == selectedModel }) {
                                 Text(selected.priceLabel).font(.footnote).foregroundStyle(.secondary)
                             }
-                            Button("Browse All Models", systemImage: "list.bullet") { keyFocused = false; showModels = true }
+                            Button("Browse All Chat Models", systemImage: "list.bullet") { keyFocused = false; activeModelPicker = .chat }
                                 .disabled(models.isEmpty)
+                            Text("Only models that support transaction queries are listed. GPT-5 models use medium reasoning effort. Prices may change. Your selected model is never replaced automatically.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            ExpenseValueRow(title: "Image Model") {
+                                Picker("Image Model", selection: $selectedImageModel) {
+                                    if !menuImageModels.contains(where: { $0.id == selectedImageModel }) {
+                                        Text(selectedImageModel == OpenRouterClient.defaultImageModelID ? "Gemini 3 Flash Preview · Default" : selectedImageModel).tag(selectedImageModel)
+                                    }
+                                    ForEach(menuImageModels) { model in
+                                        Text(model.id == OpenRouterClient.defaultImageModelID ? model.name + " · Default" : model.name).tag(model.id)
+                                    }
+                                }
+                                .labelsHidden().pickerStyle(.menu)
+                                .simultaneousGesture(TapGesture().onEnded { keyFocused = false })
+                            }
+                            if let selected = imageModels.first(where: { $0.id == selectedImageModel }) {
+                                Text(selected.priceLabel).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Button("Browse All Image Models", systemImage: "list.bullet") { keyFocused = false; activeModelPicker = .image }
+                                .disabled(imageModels.isEmpty)
                             if loadingModels { ProgressView("Loading models…") }
                             if let catalogueError {
                                 Text(catalogueError).font(.footnote).foregroundStyle(.secondary)
                                 Button("Retry Model List") { Task { await loadModels() } }
                             }
-                            Text("Only models that support transaction queries are listed. GPT-5 models use medium reasoning effort. Prices may change. Your selected model is never replaced automatically.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                            ExpenseValueRow(title: "Image Model") { Text("Gemini 2.5 Flash") }
-                            Text("Image import uses this model independently of chat. Analyze starts the upload; review each detected transaction before saving.")
+                            Text("Only models that support image input and JSON output are listed. Image import uses this model independently of chat. Analyze starts the upload; review each detected transaction before saving.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -148,8 +185,13 @@ struct AISettingsView: View {
                         .disabled(provider == .openRouter && !settings.hasKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .sheet(isPresented: $showModels) {
-                OpenRouterModelPicker(models: models, selection: $selectedModel).expenseSheetStyle(.editor)
+            .sheet(item: $activeModelPicker) { kind in
+                switch kind {
+                case .chat:
+                    OpenRouterModelPicker(title: "Chat Models", models: models, selection: $selectedModel).expenseSheetStyle(.editor)
+                case .image:
+                    OpenRouterModelPicker(title: "Image Models", models: imageModels, selection: $selectedImageModel).expenseSheetStyle(.editor)
+                }
             }
             .task(id: showAdvanced && provider == .openRouter) {
                 if showAdvanced && provider == .openRouter { await loadModels() }
@@ -163,7 +205,8 @@ struct AISettingsView: View {
     private func save() {
         keyFocused = false
         do {
-            try settings.save(key: provider == .openRouter ? key : "", model: selectedModel, consent: consent, provider: provider)
+            try settings.save(key: provider == .openRouter ? key : "", model: selectedModel,
+                imageModel: selectedImageModel, consent: consent, provider: provider)
             key = ""
             dismiss()
         } catch { self.error = error.localizedDescription }
@@ -182,19 +225,21 @@ struct AISettingsView: View {
         loadingModels = true
         defer { loadingModels = false }
         do {
-            let result = try await OpenRouterClient.shared.models()
+            let catalog = try await OpenRouterClient.shared.modelCatalog()
             try Task.checkCancellation()
-            models = result
+            models = catalog.chatModels
+            imageModels = catalog.imageModels
             catalogueError = nil
         } catch {
             guard !Task.isCancelled else { return }
-            catalogueError = "Couldn't load current models. Your selected model is unchanged; try again when connected."
+            catalogueError = "Couldn't load current models. Your selected models are unchanged; try again when connected."
         }
     }
 }
 
 private struct OpenRouterModelPicker: View {
     @Environment(\.dismiss) private var dismiss
+    let title: String
     let models: [OpenRouterModel]
     @Binding var selection: String
     @State private var search = ""
@@ -229,7 +274,7 @@ private struct OpenRouterModelPicker: View {
             .searchFocused($searchFocused)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden).expenseScreenChrome()
-            .navigationTitle("Models").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close", systemImage: "xmark") { searchFocused = false; dismiss() }.labelStyle(.iconOnly)

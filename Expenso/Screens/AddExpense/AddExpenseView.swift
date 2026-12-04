@@ -92,14 +92,8 @@ struct AddExpenseView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         if let error = viewModel.rateError {
-                            Text(viewModel.rateRecoveryMessage ?? "The exchange rate is unavailable. Retry or enter a manual rate in Rate Options.")
+                            Text("The exchange rate is unavailable. Retry or enter a manual rate in Rate Options.")
                                 .font(.caption).foregroundStyle(.red)
-                            if viewModel.canRequestNearestRate {
-                                Button("Review Available Rate", systemImage: "calendar") {
-                                    focusedField = nil
-                                    Task { await viewModel.requestNearestRate() }
-                                }
-                            }
                             Button("Retry Rate", systemImage: "arrow.clockwise") { Task { await viewModel.refreshRate() } }
                             DisclosureGroup("Details") { Text(error).font(.caption).textSelection(.enabled) }
                         }
@@ -169,7 +163,6 @@ struct AddExpenseView: View {
             }
         }
         .interactiveDismissDisabled(viewModel.isSaving)
-        .expenseRateConfirmation(viewModel)
         .onChange(of: categoryData) { _, data in categoryCatalog = CategoryCatalog.decode(data) }
         .task(id: viewModel.rateRequestKey) { await viewModel.refreshRate() }
         .task(id: displayScale) { await viewModel.prepareAttachmentPreview(maxPixelSize: 480 * displayScale) }
@@ -237,40 +230,5 @@ private struct TransactionAttachmentPreview: View {
             .frame(maxHeight: 240).clipShape(RoundedRectangle(cornerRadius: 16))
             .frame(maxWidth: .infinity, alignment: .center)
             .accessibilityLabel("Transaction attachment")
-    }
-}
-
-private struct ExpenseRateConfirmation: ViewModifier {
-    @ObservedObject var model: AddExpenseViewModel
-    @State private var isPresented = false
-
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: model.nearestRateProposal) { _, proposal in isPresented = proposal != nil }
-            .confirmationDialog("Use available exchange rate?", isPresented: $isPresented, titleVisibility: .visible) {
-                Button("Use This Rate") { model.acceptNearestRateProposal() }
-                Button("Cancel", role: .cancel) { model.dismissNearestRateProposal() }
-            } message: {
-                if let proposal = model.nearestRateProposal {
-                    Text("Use rates from \(dateLabel(proposal.date)) for the transaction dated \(dateLabel(proposal.requestedDate ?? Money.day(model.occuredOn))). The conversion will be marked estimated.")
-                }
-            }
-    }
-
-    private func dateLabel(_ day: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        guard let date = formatter.date(from: day) else { return day }
-        formatter.locale = .current
-        formatter.setLocalizedDateFormatFromTemplate("yMMMd")
-        return formatter.string(from: date)
-    }
-}
-
-extension View {
-    func expenseRateConfirmation(_ model: AddExpenseViewModel) -> some View {
-        modifier(ExpenseRateConfirmation(model: model))
     }
 }

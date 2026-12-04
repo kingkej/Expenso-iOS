@@ -205,14 +205,8 @@ private struct RemoteCandidateVerificationView: View {
                             Label(notice, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
                         }
                         if let error = reviewModel.rateError {
-                            Text(reviewModel.rateRecoveryMessage ?? "The exchange rate is unavailable. Retry or enter a manual rate in Rate Options.")
+                            Text("The exchange rate is unavailable. Retry or enter a manual rate in Rate Options.")
                                 .font(.caption).foregroundStyle(.red)
-                            if reviewModel.canRequestNearestRate {
-                                Button("Review Available Rate", systemImage: "calendar") {
-                                    focusedField = nil
-                                    Task { await reviewModel.requestNearestRate() }
-                                }
-                            }
                             Button("Retry Rate", systemImage: "arrow.clockwise") { Task { await reviewModel.refreshRate() } }
                             DisclosureGroup("Details") { Text(error).font(.caption).textSelection(.enabled) }
                         }
@@ -273,7 +267,6 @@ private struct RemoteCandidateVerificationView: View {
             .alert("Unable to Add", isPresented: $reviewModel.showAlert) { Button("OK", role: .cancel) { } }
                 message: { Text(reviewModel.alertMsg) }
         .interactiveDismissDisabled(reviewModel.isSaving || saveTask != nil)
-        .expenseRateConfirmation(reviewModel)
         .onChange(of: categoryData) { _, data in categoryCatalog = CategoryCatalog.decode(data) }
         .onChange(of: reviewModel.currency) { _, _ in resetRate() }
         .onChange(of: Money.day(reviewModel.occuredOn)) { _, _ in resetRate() }

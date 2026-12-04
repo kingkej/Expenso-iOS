@@ -70,6 +70,7 @@ final class OpenRouterSettings {
     static let shared = OpenRouterSettings()
     private(set) var hasKey = false
     private(set) var modelID: String
+    private(set) var imageModelID: String
     private(set) var allowsRemoteData: Bool
     private(set) var allowsLedgerExploration: Bool
     private(set) var provider: Provider
@@ -78,6 +79,7 @@ final class OpenRouterSettings {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let keychain: any OpenRouterKeyStore
     static let modelKey = "chat.openrouter.model"
+    static let imageModelKey = "chat.openrouter.imageModel"
     static let consentKey = "chat.openrouter.consent"
     static let explorationConsentKey = "chat.openrouter.explorationConsent"
     static let explorationConsentVersion = 2
@@ -87,6 +89,7 @@ final class OpenRouterSettings {
         self.defaults = defaults
         self.keychain = keychain ?? OpenRouterKeychain()
         modelID = defaults.string(forKey: Self.modelKey) ?? OpenRouterClient.defaultModelID
+        imageModelID = defaults.string(forKey: Self.imageModelKey) ?? OpenRouterClient.defaultImageModelID
         allowsRemoteData = defaults.bool(forKey: Self.consentKey)
         allowsLedgerExploration = defaults.integer(forKey: Self.explorationConsentKey) >= Self.explorationConsentVersion
             && defaults.bool(forKey: Self.consentKey)
@@ -109,10 +112,13 @@ final class OpenRouterSettings {
         return key
     }
 
-    func save(key: String, model: String, consent: Bool, provider: Provider) throws {
+    func save(key: String, model: String, imageModel: String? = nil, consent: Bool, provider: Provider) throws {
         // Saving credentials is not authorization to upload. credentials() still
         // requires explicit consent before chat or image import can use them.
+        let resolvedImageModel = imageModel ?? imageModelID
         guard !model.isEmpty, model.utf8.count <= 256, !model.contains(where: \.isWhitespace) else { throw OpenRouterSettingsError.invalidModel }
+        guard !resolvedImageModel.isEmpty, resolvedImageModel.utf8.count <= 256,
+              !resolvedImageModel.contains(where: \.isWhitespace) else { throw OpenRouterSettingsError.invalidModel }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             guard trimmed.hasPrefix("sk-or-"), trimmed.utf8.count <= 512,
@@ -120,10 +126,12 @@ final class OpenRouterSettings {
             try keychain.save(trimmed)
         } else if provider == .openRouter && !hasKey { throw OpenRouterSettingsError.missingKey }
         modelID = model
+        imageModelID = resolvedImageModel
         allowsRemoteData = consent
         allowsLedgerExploration = consent
         self.provider = provider
         defaults.set(model, forKey: Self.modelKey)
+        defaults.set(resolvedImageModel, forKey: Self.imageModelKey)
         defaults.set(consent, forKey: Self.consentKey)
         defaults.set(consent ? Self.explorationConsentVersion : 0, forKey: Self.explorationConsentKey)
         defaults.set(provider.rawValue, forKey: Self.providerKey)

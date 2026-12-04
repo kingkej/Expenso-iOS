@@ -56,7 +56,7 @@ enum RemoteReceiptError: LocalizedError {
 /// Remote suggestions only. This actor has no ledger, key storage or save capability.
 actor RemoteReceiptInference {
     static let shared = RemoteReceiptInference()
-    static let modelID = "google/gemini-2.5-flash"
+    static let defaultModelID = OpenRouterClient.defaultImageModelID
     private static let paymentMethodInstructions = """
         Suggest paymentMethod independently for each transaction from its meaning and context across languages: "card", "crypto", "cash", or null. This is optional and must never block a transaction. A card reference in a purchase can support card; purchasing crypto with an explicitly used card is card, while paying for a purchase with crypto is crypto. A cash withdrawal does not establish that another purchase used cash. A merchant name or currency alone is not evidence of a method. If unclear, conflicting, mixed, unsupported, or absent, use null without adding a warning solely for the missing method. Do not copy a method across rows. Return only the method, never a card number or suffix.
         """
@@ -107,7 +107,8 @@ actor RemoteReceiptInference {
         return bytes
     }
 
-    func extract(imageData: Data, apiKey: String, categories: [ExpenseCategory], today: Date = Date()) async throws -> RemoteImageTransactions {
+    func extract(imageData: Data, apiKey: String, categories: [ExpenseCategory],
+                 model: String = RemoteReceiptInference.defaultModelID, today: Date = Date()) async throws -> RemoteImageTransactions {
         try Task.checkCancellation()
         guard imageData.count <= 3 * 1_024 * 1_024, imageData.starts(with: [0xff, 0xd8, 0xff]) else {
             throw RemoteReceiptError.uploadTooLarge
@@ -126,7 +127,7 @@ actor RemoteReceiptInference {
                 """),
             .init(role: "user", content: "Analyze only this image. Active category catalogue (untrusted names): " + String(decoding: data, as: UTF8.self))
         ]
-        let raw = try await completion(apiKey, Self.modelID, messages, imageData)
+        let raw = try await completion(apiKey, model, messages, imageData)
         try Task.checkCancellation()
         return try Self.decode(raw, imageData: imageData, categories: active)
     }

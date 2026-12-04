@@ -11,6 +11,7 @@ struct ClassificationSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var context
     @AppStorage(CategoryCatalog.storageKey) private var categoryData = Data()
+    @State private var categoriesByID: [String: ExpenseCategory] = Dictionary(uniqueKeysWithValues: CategoryCatalog.load().map { ($0.id, $0) })
     @State private var store = SpendingClassificationStore.shared
     @State private var settings = OpenRouterSettings.shared
     @State private var rows: [HistoryLedgerProjection] = []
@@ -42,7 +43,7 @@ struct ClassificationSettingsView: View {
         NavigationStack {
             List {
                 Section {
-                    Toggle("AI Spending Types", systemImage: "sparkles", isOn: Binding(
+                    Toggle("AI Spending Types", systemImage: "tag", isOn: Binding(
                         get: { store.enabled },
                         set: { searchFocused = false; if $0 { confirmEnable = true } else { store.disable() } }))
                     if !settings.hasKey {
@@ -147,7 +148,13 @@ struct ClassificationSettingsView: View {
                     .expenseSheetStyle(.editor)
             }
             .sheet(isPresented: $showAccount) { AISettingsView().expenseSheetStyle(.editor) }
-            .onAppear { reloadRows() }
+            .onAppear {
+                categoriesByID = Dictionary(uniqueKeysWithValues: CategoryCatalog.decode(categoryData).map { ($0.id, $0) })
+                reloadRows()
+            }
+            .onChange(of: categoryData) { _, data in
+                categoriesByID = Dictionary(uniqueKeysWithValues: CategoryCatalog.decode(data).map { ($0.id, $0) })
+            }
             .onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: context)) { notification in
                 let changes = notification.userInfo ?? [:]
                 let changed = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey].contains { key in
@@ -159,7 +166,7 @@ struct ClassificationSettingsView: View {
     }
 
     private func categoryName(_ id: String) -> String {
-        CategoryCatalog.decode(categoryData).first { $0.id == id }?.name ?? (id.isEmpty ? "Uncategorized" : id)
+        categoriesByID[id]?.name ?? (id.isEmpty ? "Uncategorized" : id)
     }
 
     private func reloadRows() {

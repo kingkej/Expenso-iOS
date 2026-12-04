@@ -9,23 +9,58 @@ struct InsightsTrendChart: View {
     let calendar: Calendar
     @Binding var selectedDate: Date?
 
+    private var averageAmount: Double? {
+        guard buckets.count > 1 else { return nil }
+        let total = buckets.reduce(0.0) { $0 + NSDecimalNumber(decimal: $1.amount).doubleValue }
+        guard total > 0 else { return nil }
+        return total / Double(buckets.count)
+    }
+
+    private var maxDays: Int {
+        buckets.map { $0.range(calendar: calendar).dayCount }.max() ?? 1
+    }
+
     var body: some View {
         let selectedID = selectedBucket?.id
-        Chart(buckets, id: \.id) { bucket in
-            // Explicit bounds draw columns from zero, inside the same calendar
-            // interval used for selection. xStart/xEnd/y BarMark draws dashes.
-            RectangleMark(xStart: .value("Period Start", bucket.id.addingTimeInterval(bucket.endExclusive.timeIntervalSince(bucket.id) * 0.15)),
-                    xEnd: .value("Period End", bucket.endExclusive.addingTimeInterval(-bucket.endExclusive.timeIntervalSince(bucket.id) * 0.15)),
+        let maxValue = NSDecimalNumber(decimal: buckets.map(\.amount).max() ?? 0).doubleValue
+        Chart {
+            if let average = averageAmount {
+                RuleMark(y: .value("Average", average))
+                    .foregroundStyle(.secondary.opacity(0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    .annotation(position: .top, alignment: .trailing, spacing: 2) {
+                        Text("Avg")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+            }
+            ForEach(buckets, id: \.id) { bucket in
+                let span = bucket.endExclusive.timeIntervalSince(bucket.id)
+                let inset = span * 0.16
+                let amount = NSDecimalNumber(decimal: bucket.amount).doubleValue
+                // Explicit bounds draw columns from zero, inside the same calendar
+                // interval used for selection. xStart/xEnd/y BarMark draws dashes.
+                RectangleMark(
+                    xStart: .value("Period Start", bucket.id.addingTimeInterval(inset)),
+                    xEnd: .value("Period End", bucket.endExclusive.addingTimeInterval(-inset)),
                     yStart: .value("\(title) in \(currency)", 0),
-                    yEnd: .value("\(title) in \(currency)", NSDecimalNumber(decimal: bucket.amount).doubleValue))
-                .foregroundStyle(.tint)
-                .opacity(selectedID == nil || selectedID == bucket.id ? 1 : 0.35)
+                    yEnd: .value("\(title) in \(currency)", amount)
+                )
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color.accentColor, Color.accentColor.opacity(0.68)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                )
+                .cornerRadius(4)
+                .opacity(selectedID == nil || selectedID == bucket.id ? 1 : 0.3)
                 .accessibilityLabel(bucket.range(calendar: calendar).formatted(calendar: calendar))
                 .accessibilityValue(Money.format(bucket.amount, currency: currency))
-            if selectedID == bucket.id {
-                RuleMark(x: .value("Selected Period", midpoint(bucket)))
-                    .foregroundStyle(.secondary)
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            }
+            if let selected = selectedBucket {
+                RuleMark(x: .value("Selected Period", midpoint(selected)))
+                    .foregroundStyle(.secondary.opacity(0.6))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }
         .chartXSelection(value: $selectedDate)
@@ -33,39 +68,51 @@ struct InsightsTrendChart: View {
             // A tap keeps the selected detail visible and does not capture
             // vertical scrolling in the surrounding ScrollView.
             SpatialTapGesture().onEnded { value in
-                proxy.selectXValue(at: value.location.x)
+                if let tapped: Date = proxy.value(atX: value.location.x),
+                   let tappedBucket = buckets.first(where: { tapped >= $0.id && tapped < $0.endExclusive }) {
+                    if selectedBucket?.id == tappedBucket.id {
+                        selectedDate = nil
+                    } else {
+                        selectedDate = midpoint(tappedBucket)
+                    }
+                }
             }
         }
         .chartXScale(domain: (buckets.first?.id ?? .distantPast)...(buckets.last?.endExclusive ?? .distantFuture))
-        .chartYScale(domain: 0...max(1, NSDecimalNumber(decimal: buckets.map(\.amount).max() ?? 0).doubleValue * 1.1))
+        .chartYScale(domain: 0...max(1, maxValue * 1.15))
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine()
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                    .foregroundStyle(.quaternary)
                 AxisValueLabel {
                     if let amount = value.as(Double.self) {
                         Text(amount, format: .number.notation(.compactName))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
         .chartXAxis {
             AxisMarks(values: axisBuckets.map(midpoint)) { value in
-                AxisValueLabel {
+                AxisValueLabel(centered: true) {
                     if let date = value.as(Date.self), let bucket = buckets.first(where: { midpoint($0) == date }) {
                         Text(axisLabel(bucket))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .chartYAxisLabel(currency)
-        .frame(height: 200)
+        .frame(height: 190)
         .accessibilityRepresentation {
             // Keep every period selectable with VoiceOver without displaying
             // a second, duplicate table beneath the chart.
             VStack {
                 ForEach(buckets) { bucket in
                     Button {
-                        selectedDate = midpoint(bucket)
+                        selectedDate = selectedID == bucket.id ? nil : midpoint(bucket)
                     } label: {
                         Text("\(bucket.range(calendar: calendar).formatted(calendar: calendar)), \(Money.format(bucket.amount, currency: currency)), \(bucket.count) transactions")
                     }
@@ -86,12 +133,12 @@ struct InsightsTrendChart: View {
     }
 
     private func axisLabel(_ bucket: InsightsBucket) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        let maxDays = buckets.map { $0.range(calendar: calendar).dayCount }.max() ?? 1
-        formatter.setLocalizedDateFormatFromTemplate(maxDays == 1 ? "MMMd" : maxDays <= 31 ? "yMMM" : "y")
-        return formatter.string(from: bucket.id)
+        if maxDays == 1 {
+            return bucket.id.formatted(.dateTime.month(.abbreviated).day())
+        } else if maxDays <= 31 {
+            return bucket.id.formatted(.dateTime.month(.abbreviated).year(.twoDigits))
+        }
+        return bucket.id.formatted(.dateTime.year())
     }
 
     private var selectedBucket: InsightsBucket? {
@@ -105,48 +152,79 @@ struct InsightsCategoryChart: View {
     let catalog: [ExpenseCategory]
     let currency: String
     @Binding var selectedID: String?
-    @ScaledMetric(relativeTo: .caption) private var categoryRowHeight: CGFloat = 36
-    @ScaledMetric(relativeTo: .caption) private var axisHeight: CGFloat = 32
+    @ScaledMetric(relativeTo: .caption) private var categoryRowHeight: CGFloat = 34
+    @ScaledMetric(relativeTo: .caption) private var axisHeight: CGFloat = 26
 
-    var body: some View {
-        GeometryReader { geometry in
-            chart(labelWidth: min(160, geometry.size.width * 0.45))
-        }
-        .frame(height: CGFloat(max(categories.count, 1)) * min(categoryRowHeight, 96) + min(axisHeight, 72))
-        .accessibilityLabel("Ranked categories in \(currency)")
-        .accessibilityHint("Category rows below show full names and open matching transactions.")
+    private var namesByID: [String: String] {
+        Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.name) })
     }
 
-    private func chart(labelWidth: CGFloat) -> some View {
-        Chart(categories, id: \.id) { category in
-            BarMark(x: .value("Amount in \(currency)", NSDecimalNumber(decimal: category.amount).doubleValue),
-                    y: .value("Category", category.id))
-                .foregroundStyle(.tint)
-                .opacity(selectedID == nil || selectedID == category.id ? 1 : 0.35)
+    var body: some View {
+        let maxValue = NSDecimalNumber(decimal: categories.map(\.amount).max() ?? 0).doubleValue
+        GeometryReader { geometry in
+            let labelWidth = min(116, max(76, geometry.size.width * 0.34))
+            Chart(categories, id: \.id) { category in
+                BarMark(
+                    x: .value("Amount in \(currency)", NSDecimalNumber(decimal: category.amount).doubleValue),
+                    y: .value("Category", category.id),
+                    width: .fixed(14)
+                )
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color.accentColor.opacity(0.75), Color.accentColor],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                )
+                .cornerRadius(5)
+                .opacity(selectedID == nil || selectedID == category.id ? 1 : 0.3)
                 .accessibilityLabel(name(category.id))
                 .accessibilityValue(Money.format(category.amount, currency: currency))
-        }
-        .chartYScale(domain: categories.map(\.id))
-        .chartYSelection(value: $selectedID)
-        .chartYAxis {
-            AxisMarks { value in
-                AxisValueLabel {
-                    if let id = value.as(String.self) {
-                        Text(name(id))
-                            .font(.caption)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.trailing)
-                            .frame(maxWidth: labelWidth, alignment: .trailing)
-                            .fixedSize(horizontal: false, vertical: true)
+            }
+            .chartYScale(domain: categories.map(\.id))
+            .chartXScale(domain: 0...max(1, maxValue * 1.08))
+            .chartYSelection(value: $selectedID)
+            .chartGesture { proxy in
+                SpatialTapGesture().onEnded { value in
+                    if let tapped: String = proxy.value(atY: value.location.y) {
+                        selectedID = selectedID == tapped ? nil : tapped
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: categories.map(\.id)) { value in
+                    AxisValueLabel(horizontalSpacing: 10) {
+                        if let id = value.as(String.self) {
+                            Text(name(id))
+                                .font(.caption.weight(selectedID == id ? .semibold : .regular))
+                                .foregroundStyle(selectedID == nil || selectedID == id ? .primary : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(width: labelWidth, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+            .chartXAxis {
+                AxisMarks(position: .bottom, values: .automatic(desiredCount: 3)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(.quaternary)
+                    AxisValueLabel {
+                        if let amount = value.as(Double.self) {
+                            Text(amount, format: .number.notation(.compactName))
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
         }
-        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 3)) }
-        .chartXAxisLabel(currency)
+        .frame(height: CGFloat(max(categories.count, 1)) * min(categoryRowHeight, 64) + min(axisHeight, 44))
+        .accessibilityLabel("Ranked categories in \(currency)")
+        .accessibilityHint("Category rows below show full names and open matching transactions.")
     }
 
     private func name(_ id: String) -> String {
-        catalog.first { $0.id == id }?.name ?? (id.isEmpty ? "Uncategorized" : id)
+        namesByID[id] ?? (id.isEmpty ? "Uncategorized" : getTransTagTitle(transTag: id))
     }
 }

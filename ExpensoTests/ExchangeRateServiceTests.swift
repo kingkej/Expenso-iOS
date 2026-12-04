@@ -325,10 +325,9 @@ struct ExchangeRateServiceTests {
             fixture.directory.appendingPathComponent("2026-10-06.json").path))
     }
 
-    @Test("Editor estimates require acceptance and survive the same-key save refresh")
-    @MainActor func editorRateAcceptance() async throws {
+    @Test("Editor automatically uses the nearest available rate and reuses it on save refresh")
+    @MainActor func editorUsesNearestAvailableRateAutomatically() async throws {
         let fixture = RateFixture(replies: [
-            .http(404, ""), .http(404, ""),
             .http(200, "{\"versions\":[\"2026.10.3\"]}"),
             .http(404, ""), .http(404, ""), .http(200, Self.payload())
         ])
@@ -339,14 +338,9 @@ struct ExchangeRateServiceTests {
         model.occuredOn = Calendar(identifier: .gregorian)
             .date(from: DateComponents(year: 2026, month: 10, day: 4, hour: 12))!
         await model.refreshRate()
-        #expect(model.canRequestNearestRate)
-        await model.requestNearestRate()
-        #expect(model.rateSnapshot == nil)
-        #expect(model.conversionPreview == nil)
-        #expect(model.nearestRateProposal?.requestedDate == "2026-10-04")
-        model.acceptNearestRateProposal()
-        #expect(model.nearestRateProposal == nil)
+        #expect(model.rateError == nil)
         #expect(model.rateSnapshot?.date == "2026-10-03")
+        #expect(model.rateSnapshot?.requestedDate == "2026-10-04")
         #expect(model.rateSnapshot?.isApproximate == true)
         #expect(model.conversionPreview != nil)
         let requestCount = fixture.requests.count
@@ -356,35 +350,12 @@ struct ExchangeRateServiceTests {
         model.currency = "RUB"
         await model.refreshRate()
         #expect(model.rateSnapshot == nil)
-        #expect(!model.canRequestNearestRate)
     }
 
-    @Test("Changing the transaction date rejects a stale nearest-date proposal")
-    @MainActor func staleEditorRateProposal() async {
-        let fixture = RateFixture(replies: [
-            .http(404, ""), .http(404, ""),
-            .http(200, "{\"versions\":[\"2026.10.3\"]}"),
-            .http(404, ""), .http(404, ""), .http(200, Self.payload())
-        ])
-        defer { fixture.dispose() }
-        let model = AddExpenseViewModel(baseCurrency: "RUB", rateService: fixture.service())
-        model.currency = "BAM"
-        model.occuredOn = Calendar(identifier: .gregorian)
-            .date(from: DateComponents(year: 2026, month: 10, day: 4, hour: 12))!
-        await model.refreshRate()
-        await model.requestNearestRate()
-        #expect(model.nearestRateProposal != nil)
-        model.occuredOn = Calendar(identifier: .gregorian)
-            .date(from: DateComponents(year: 2026, month: 10, day: 2, hour: 12))!
-        model.acceptNearestRateProposal()
-        #expect(model.rateSnapshot == nil)
-        #expect(model.nearestRateProposal == nil)
-        #expect(!model.canRequestNearestRate)
-    }
-
-    @Test("A connection failure never offers the editor a different publication day")
+    @Test("A connection failure never substitutes a different publication day in the editor")
     @MainActor func editorOfflineRecovery() async {
         let fixture = RateFixture(replies: [
+            .failure(.notConnectedToInternet),
             .failure(.notConnectedToInternet), .failure(.notConnectedToInternet)
         ])
         defer { fixture.dispose() }
@@ -393,11 +364,9 @@ struct ExchangeRateServiceTests {
         model.occuredOn = Calendar(identifier: .gregorian)
             .date(from: DateComponents(year: 2026, month: 10, day: 4, hour: 12))!
         await model.refreshRate()
+        #expect(model.rateSnapshot == nil)
         #expect(model.rateError != nil)
-        #expect(!model.canRequestNearestRate)
-        await model.requestNearestRate()
-        #expect(model.nearestRateProposal == nil)
-        #expect(fixture.requests.count == 2)
+        #expect(fixture.requests.count == 3)
     }
 }
 

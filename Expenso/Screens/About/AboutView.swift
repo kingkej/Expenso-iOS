@@ -9,6 +9,7 @@ import SwiftUI
 
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 56
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
@@ -20,7 +21,7 @@ struct AboutView: View {
                 Section {
                     VStack(spacing: 12) {
                         Image(systemName: "chart.pie.fill")
-                            .font(.system(size: 64))
+                            .font(.system(size: iconSize))
                             .foregroundStyle(.tint)
                             .accessibilityHidden(true)
                         Text(APP_NAME)

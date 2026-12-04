@@ -324,6 +324,26 @@ struct OpenRouterClientTests {
         #expect(request.httpBody == nil)
     }
 
+    @Test("Model catalog filters vision models by image input, text output, and response_format in one request")
+    func imageModelCatalog() async throws {
+        let payload = Data(#"""
+        {"data":[
+            {"id":"chat-only","name":"Chat Only","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","tool_choice","response_format"],"architecture":{"input_modalities":["text"],"output_modalities":["text"],"modality":"text->text"}},
+            {"id":"vision-no-json","name":"Vision No JSON","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","tool_choice"],"architecture":{"input_modalities":["text","image"],"output_modalities":["text"],"modality":"text+image->text"}},
+            {"id":"image-gen","name":"Image Generator","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["response_format"],"architecture":{"input_modalities":["text","image"],"output_modalities":["image"],"modality":"text+image->image"}},
+            {"id":"text-to-image","name":"Text To Image","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["response_format"],"architecture":{"modality":"text->image"}},
+            {"id":"vision-legacy","name":"Vision Legacy","pricing":{"prompt":"0.0000002","completion":"0.0000008"},"supported_parameters":["response_format"],"architecture":{"modality":"text+image->text"}},
+            {"id":"vision-good","name":"Vision Good","pricing":{"prompt":"0.0000001","completion":"0.0000004"},"supported_parameters":["tools","tool_choice","response_format"],"architecture":{"input_modalities":["text","image"],"output_modalities":["text"],"modality":"text+image->text"}}
+        ]}
+        """#.utf8)
+        let fixture = RouterFixture(reply: .http(200, payload))
+        defer { fixture.dispose() }
+        let catalog = try await fixture.client.modelCatalog()
+        #expect(fixture.requests.count == 1)
+        #expect(catalog.chatModels.map(\.id) == ["chat-only", "vision-good", "vision-no-json"])
+        #expect(catalog.imageModels.map(\.id) == ["vision-good", "vision-legacy"])
+    }
+
     @Test("Invalid authentication and pre-entry cancellation perform no HTTP")
     func beforeTransport() async {
         let fixture = RouterFixture(reply: .http(200, Data()))

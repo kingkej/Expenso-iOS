@@ -230,6 +230,7 @@ final class ReceiptImportModel {
         cancel()
         let id = UUID()
         let revision = settings.revision
+        let selectedImageModel = settings.imageModelID
         requestID = id
         isReading = true
         error = nil
@@ -239,10 +240,10 @@ final class ReceiptImportModel {
                 guard let self, self.requestID == id, settings.revision == revision,
                       settings.provider == .openRouter, settings.allowsRemoteData else { return }
                 let result = try await RemoteReceiptInference.shared.extract(imageData: imageData,
-                    apiKey: key, categories: categories)
+                    apiKey: key, categories: categories, model: selectedImageModel)
                 try Task.checkCancellation()
                 guard self.requestID == id, settings.revision == revision,
-                      settings.provider == .openRouter else { return }
+                      settings.provider == .openRouter, settings.allowsRemoteData else { return }
                 self.remoteResult = result
                 self.isReading = false
                 self.task = nil
@@ -372,7 +373,7 @@ struct ReceiptImportView: View {
                                 .primaryActionStyle()
                                 .padding(.horizontal, 20).padding(.vertical, 12)
                         } else if hasInput, settings.provider == .openRouter {
-                            Button("Analyze", systemImage: "sparkles") {
+                            Button("Analyze", systemImage: "doc.text.viewfinder") {
                                 guard canAnalyze else { return }
                                 inputFocused = false
                                 let categories = CategoryCatalog.decode(categoryData).filter { !$0.isArchived }

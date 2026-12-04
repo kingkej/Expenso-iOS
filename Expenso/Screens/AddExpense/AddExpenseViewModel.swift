@@ -16,9 +16,7 @@ class AddExpenseViewModel: ObservableObject {
     private var initialRevision: TransactionRevision?
     private var rateRequestID: UUID?
     private let rateService: ExchangeRateService
-    private var unpublishedRateKey: String?
-    private var nearestProposalKey: String?
-    private var acceptedEstimateKey: String?
+    private var resolvedRateKey: String?
     private let baseCurrencyOverride: String?
     private let categoryDefaults: UserDefaults
     private let initialDraftDate: Date
@@ -36,7 +34,6 @@ class AddExpenseViewModel: ObservableObject {
     @Published var isFetchingRate = false
     @Published var isSaving = false
     @Published var rateError: String?
-    @Published private(set) var nearestRateProposal: CurrencyRateSnapshot?
     @Published var occuredOn = Date()
     @Published var note = ""
     @Published var typeTitle = "Expense"
@@ -165,10 +162,7 @@ class AddExpenseViewModel: ObservableObject {
         let nextDate = date ?? occuredOn
         if self.currency != currency || Money.day(occuredOn) != Money.day(nextDate) {
             rateRequestID = nil
-            unpublishedRateKey = nil
-            nearestProposalKey = nil
-            acceptedEstimateKey = nil
-            nearestRateProposal = nil
+            resolvedRateKey = nil
             rateSnapshot = nil
             useManualRate = false
             manualRate = ""
@@ -199,21 +193,19 @@ class AddExpenseViewModel: ObservableObject {
         let day = Money.day(occuredOn)
         let base = conversionCurrency
         rateError = nil
-        unpublishedRateKey = nil
-        nearestRateProposal = nil
-        nearestProposalKey = nil
-        if acceptedEstimateKey == key, let snapshot = rateSnapshot,
-           snapshot.requestedDate == day, snapshot.isApproximate,
+        if resolvedRateKey == key, let snapshot = rateSnapshot,
+           (snapshot.requestedDate == day || (!snapshot.isApproximate && snapshot.date == day)),
            (try? snapshot.rate(from: currency, to: base)) != nil {
             isFetchingRate = false
             return
         }
-        acceptedEstimateKey = nil
+        resolvedRateKey = nil
         if useManualRate { rateSnapshot = nil; isFetchingRate = false; return }
         if let original = expenseObj, original.originalCurrency == currency,
            Money.day(original.occuredOn ?? occuredOn) == day,
            let locked = original.lockedRates, (try? locked.rate(from: currency, to: base)) != nil {
             rateSnapshot = locked
+            resolvedRateKey = key
             isFetchingRate = false
             return
         }
@@ -221,84 +213,19 @@ class AddExpenseViewModel: ObservableObject {
         isFetchingRate = true
         rateSnapshot = nil
         do {
-            let snapshot = try await rateService.snapshot(for: day)
+            let snapshot = try await rateService.nearestAvailableSnapshot(for: day)
             try Task.checkCancellation()
             guard key == rateRequestKey, rateRequestID == id else { return }
             _ = try snapshot.rate(from: currency, to: base)
             rateSnapshot = snapshot
+            resolvedRateKey = key
         } catch {
             guard key == rateRequestKey, rateRequestID == id else { return }
             if !Task.isCancelled {
                 rateError = error.localizedDescription
-                if case ExchangeRateError.notPublished = error { unpublishedRateKey = key }
             }
         }
         if key == rateRequestKey, rateRequestID == id { isFetchingRate = false }
-    }
-
-    var canRequestNearestRate: Bool {
-        unpublishedRateKey == rateRequestKey && !useManualRate && currency != conversionCurrency && !isFetchingRate
-    }
-
-    var rateRecoveryMessage: String? {
-        guard unpublishedRateKey == rateRequestKey else { return nil }
-        return "Rates aren't published for this date. Review an available date or enter a manual rate."
-    }
-
-    /// Load a proposal only; a different day's rate cannot be saved until the
-    /// editor shows both dates and the user explicitly accepts it.
-    func requestNearestRate() async {
-        guard !Task.isCancelled, canRequestNearestRate else { return }
-        let id = UUID()
-        rateRequestID = id
-        let key = rateRequestKey
-        let day = Money.day(occuredOn)
-        let originalCurrency = currency
-        let targetCurrency = conversionCurrency
-        nearestRateProposal = nil
-        nearestProposalKey = nil
-        isFetchingRate = true
-        defer {
-            if key == rateRequestKey, rateRequestID == id { isFetchingRate = false }
-        }
-        do {
-            let snapshot = try await rateService.nearestAvailableSnapshot(for: day)
-            try Task.checkCancellation()
-            guard key == rateRequestKey, rateRequestID == id else { return }
-            _ = try snapshot.rate(from: originalCurrency, to: targetCurrency)
-            if snapshot.isApproximate {
-                nearestRateProposal = snapshot
-                nearestProposalKey = key
-            } else {
-                // The requested day may have become available during recovery.
-                rateSnapshot = snapshot
-                unpublishedRateKey = nil
-                rateError = nil
-            }
-        } catch {
-            guard key == rateRequestKey, rateRequestID == id, !Task.isCancelled else { return }
-            rateError = error.localizedDescription
-        }
-    }
-
-    func acceptNearestRateProposal() {
-        guard let proposal = nearestRateProposal, nearestProposalKey == rateRequestKey,
-              proposal.requestedDate == Money.day(occuredOn), proposal.isApproximate,
-              (try? proposal.rate(from: currency, to: conversionCurrency)) != nil else {
-            dismissNearestRateProposal()
-            return
-        }
-        rateSnapshot = proposal
-        acceptedEstimateKey = rateRequestKey
-        nearestRateProposal = nil
-        nearestProposalKey = nil
-        unpublishedRateKey = nil
-        rateError = nil
-    }
-
-    func dismissNearestRateProposal() {
-        nearestRateProposal = nil
-        nearestProposalKey = nil
     }
 
     private func selectedSnapshot() throws -> CurrencyRateSnapshot? {

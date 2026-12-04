@@ -9,6 +9,7 @@ struct TransactionHistoryRecord: Sendable, Equatable {
     var currency: String
     var originalAmount: Decimal?
     var occurredOn: Date?
+    var paymentMethod: PaymentMethod? = nil
 }
 
 struct TransactionHistoryFilter: Sendable, Equatable {

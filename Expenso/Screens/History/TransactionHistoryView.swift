@@ -10,6 +10,19 @@ private struct HistoryRow: Identifiable, Sendable {
     let usesEstimatedConversion: Bool
 }
 
+private struct HistoryDaySection: Identifiable, Sendable {
+    let day: Date?
+    let title: String
+    let netTotal: Decimal?
+    let rows: [HistoryRow]
+    var id: TimeInterval { day?.timeIntervalSince1970 ?? -1 }
+}
+
+private struct CategoryHistoryDestination: Identifiable {
+    let tag: String
+    var id: String { tag }
+}
+
 struct HistoryFilteredTotals: Sendable {
     var income: Decimal? = 0
     var expense: Decimal? = 0
@@ -56,7 +69,7 @@ struct HistoryLedgerProjection: Sendable {
         identity.expression = NSExpression(format: "SELF")
         identity.expressionResultType = .objectIDAttributeType
         let names = ["title", "note", "type", "tag", "occuredOn", "createdAt", "amount",
-                     "currencyCode", "amountText", "rateSnapshotData"]
+                     "currencyCode", "amountText", "rateSnapshotData", "paymentMethod"]
         var properties: [Any] = [identity]
         properties.append(contentsOf: names.compactMap { entity.attributesByName[$0] })
         request.propertiesToFetch = properties
@@ -78,7 +91,8 @@ struct HistoryLedgerProjection: Sendable {
             projections[id] = Self(id: id, record: TransactionHistoryRecord(
                 title: values["title"] as? String ?? "", note: values["note"] as? String ?? "",
                 type: values["type"] as? String ?? "", category: values["tag"] as? String ?? "",
-                currency: currency, originalAmount: amount, occurredOn: values["occuredOn"] as? Date),
+                currency: currency, originalAmount: amount, occurredOn: values["occuredOn"] as? Date,
+                paymentMethod: (values["paymentMethod"] as? String).flatMap(PaymentMethod.init(rawValue:))),
                 createdAt: values["createdAt"] as? Date, rateSnapshotData: values["rateSnapshotData"] as? Data)
         }
         // Read only already-realized pending objects; never fire a receipt-bearing fault here.
@@ -87,7 +101,8 @@ struct HistoryLedgerProjection: Sendable {
             projections[object.objectID] = Self(id: object.objectID, record: TransactionHistoryRecord(
                 title: object.title ?? "", note: object.note ?? "", type: object.type ?? "",
                 category: object.tag ?? "", currency: object.originalCurrency,
-                originalAmount: object.originalDecimal, occurredOn: object.occuredOn), createdAt: object.createdAt,
+                originalAmount: object.originalDecimal, occurredOn: object.occuredOn,
+                paymentMethod: object.paymentMethodValue), createdAt: object.createdAt,
                 rateSnapshotData: object.supportsCurrencyMetadata ? object.rateSnapshotData : nil)
         }
         for object in context.deletedObjects { projections.removeValue(forKey: object.objectID) }
@@ -153,11 +168,16 @@ struct TransactionHistorySheet: View {
 
 struct TransactionHistoryView: View {
     @Environment(\.managedObjectContext) private var context
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.appAccentColor) private var accentColor
     @EnvironmentObject private var mutations: LedgerMutationService
     @AppStorage(CurrencySettings.key) private var baseCurrency = "RUB"
+    @AppStorage(AmountDisplaySettings.compactKey) private var compactAmounts = false
     @AppStorage(CategoryCatalog.storageKey) private var categoryData = Data()
+    @State private var categoriesByID: [String: ExpenseCategory] = [:]
     @State private var filter: TransactionHistoryFilter
     @State private var rows: [HistoryRow] = []
+    @State private var daySections: [HistoryDaySection] = []
     @State private var projections: [HistoryLedgerProjection] = []
     @State private var allRows: [HistoryRow] = []
     @State private var totals = HistoryFilteredTotals()
@@ -167,6 +187,7 @@ struct TransactionHistoryView: View {
     @State private var showDelete = false
     @State private var errorMessage: String?
     @State private var detail: HistoryDetail?
+    @State private var categorySheet: CategoryHistoryDestination?
     @State private var isReloading = false
     @FocusState private var searchFocused: Bool
     @State private var displayTask: Task<Void, Never>?
@@ -181,69 +202,104 @@ struct TransactionHistoryView: View {
     init(initialFilter: TransactionHistoryFilter = TransactionHistoryFilter()) {
         // Drilldowns seed the filter once; users can freely change it after navigation.
         _filter = State(initialValue: initialFilter)
+        _categoriesByID = State(initialValue: Self.decodeCategories(CategoryCatalog.load()))
+    }
+
+    private static func decodeCategories(_ items: [ExpenseCategory]) -> [String: ExpenseCategory] {
+        Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+    }
+
+    private var navigationTitleText: String {
+        if let category = filter.category {
+            return categoryName(for: category)
+        }
+        return "History"
+    }
+
+    private func categoryName(for id: String) -> String {
+        if let name = categoriesByID[id]?.name { return name }
+        return id.isEmpty ? "Uncategorized" : getTransTagTitle(transTag: id)
     }
 
     var body: some View {
         List(selection: $selection) {
             Section {
-                LabeledContent("Income", value: totalLabel(totals.income))
-                LabeledContent("Expense", value: totalLabel(totals.expense))
-                LabeledContent("Net Cash Flow", value: totalLabel(totals.netCashFlow))
-            } header: { Text("Filtered Totals · \(baseCurrency)") } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !preparingRows && (totals.income == nil || totals.expense == nil) {
-                        Text("Some transactions need an amount or exchange rate before totals are available.")
-                    }
-                    if totals.excludedUnknownTypes > 0 {
-                        Text("\(totals.excludedUnknownTypes) transactions have an unknown type and are excluded.")
-                    }
-                    if totals.estimatedConversionCount > 0 {
-                        Text("\(totals.estimatedConversionCount) transactions use estimated exchange rates from another date.")
-                    }
-                    DisclosureGroup("How totals work") {
-                        Text("Cash flow is income minus expenses, not an account balance. Totals use saved exchange rates. Missing conversions make the affected total unavailable.")
+                VStack(alignment: .leading, spacing: 10) {
+                    totalsSummaryCard
+                    if filter.hasAdvancedFilters {
+                        activeFilterChips
                     }
                 }
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
-            Section {
-                Text("\(rows.count) matching transactions")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if filter.hasAdvancedFilters {
-                    if let type = filter.type { LabeledContent("Type", value: type.capitalized) }
-                    if let category = filter.category { LabeledContent("Category", value: getTransTagTitle(transTag: category)) }
-                    if let start = filter.startDay { LabeledContent("From", value: start.formatted(date: .abbreviated, time: .omitted)) }
-                    if let end = filter.endDay { LabeledContent("Through", value: end.formatted(date: .abbreviated, time: .omitted)) }
-                    if let currency = filter.currency { LabeledContent("Original Currency", value: currency) }
-                    if filter.minimumAmount != nil || filter.maximumAmount != nil {
-                        LabeledContent("Original Amount", value: "\(filter.minimumAmount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "0") – \(filter.maximumAmount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "No maximum")")
-                    }
-                    Button("Clear Filters", systemImage: "xmark.circle") {
-                        let search = filter.search
-                        filter = TransactionHistoryFilter(search: search)
-                    }
-                }
-            }
+
             if preparingRows {
-                ProgressView("Loading transactions…")
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading transactions…")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+                }
+                .listRowBackground(Color.clear)
             } else if rows.isEmpty {
-                ContentUnavailableView("No Matching Transactions", systemImage: "magnifyingglass",
-                    description: Text("Change your search or filters to see more history."))
-            }
-            ForEach(rows) { row in
-                VStack(alignment: .leading) {
-                    if editMode.isEditing {
-                        HistoryTransactionRow(row: row)
-                    } else {
-                        Button { presentDetails(row.id) } label: { HistoryTransactionRow(row: row) }
-                            .buttonStyle(.plain)
+                Section {
+                    ContentUnavailableView("No Matching Transactions", systemImage: "magnifyingglass",
+                        description: Text("Change your search or filters to see more history."))
+                        .padding(.vertical, 24)
+                }
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(daySections) { section in
+                    Section {
+                        ForEach(section.rows) { row in
+                            let category = categoriesByID[row.record.category]
+                            HistoryTransactionRow(
+                                row: row,
+                                category: category,
+                                isEditing: editMode.isEditing,
+                                onSelect: { presentDetails(row.id) },
+                                onCategory: { tag in
+                                    searchFocused = false
+                                    categorySheet = CategoryHistoryDestination(tag: tag)
+                                }
+                            )
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 14))
+                            .tag(row.id)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if !editMode.isEditing {
+                                    Button("Delete", systemImage: "trash", role: .destructive) {
+                                        perform { try mutations.delete(ids: [row.id], context: context) }
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text(section.title)
+                            Spacer()
+                            if let totalText = dayTotalLabel(section.netTotal) {
+                                Text(totalText)
+                                    .monospacedDigit()
+                                    .foregroundStyle((section.netTotal ?? 0) > 0 ? Color.green : Color.secondary)
+                            }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
                     }
                 }
-                .tag(row.id)
             }
         }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
         .environment(\.editMode, $editMode)
         .expenseScreenChrome(bottom: !editMode.isEditing && !mutations.hasUndo)
-        .navigationTitle("History")
+        .navigationTitle(navigationTitleText)
         .searchable(text: $filter.search, prompt: "Search titles and notes")
         .searchPresentationToolbarBehavior(.avoidHidingContent)
         .searchFocused($searchFocused)
@@ -267,6 +323,12 @@ struct TransactionHistoryView: View {
         .sheet(item: $detail) { item in
             HistoryDetailSheet(expense: item.expense).expenseSheetStyle(.editor)
         }
+        .sheet(item: $categorySheet) { destination in
+            TransactionHistorySheet(initialFilter: TransactionHistoryFilter(
+                category: destination.tag, startDay: filter.startDay, endDay: filter.endDay
+            ))
+            .expenseSheetStyle(.editor)
+        }
         .confirmationDialog("Delete \(selection.count) selected transactions?", isPresented: $showDelete, titleVisibility: .visible) {
             Button("Delete Transactions", role: .destructive) {
                 perform { try mutations.delete(ids: selection, context: context) }
@@ -275,12 +337,18 @@ struct TransactionHistoryView: View {
         .alert("History", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
-        .onAppear { reload() }
+        .onAppear {
+            categoriesByID = Self.decodeCategories(CategoryCatalog.decode(categoryData))
+            reload()
+        }
         .onDisappear {
             displayTask?.cancel()
             filterTask?.cancel()
             displayGeneration = UUID()
             filterGeneration = UUID()
+        }
+        .onChange(of: categoryData) { _, data in
+            categoriesByID = Self.decodeCategories(CategoryCatalog.decode(data))
         }
         .onChange(of: filter) { old, updated in applyFilters(debounce: old.search != updated.search) }
         .onChange(of: baseCurrency) { _, _ in rebuildDisplayRows() }
@@ -307,6 +375,152 @@ struct TransactionHistoryView: View {
             if changedRows || changes[NSInvalidatedAllObjectsKey] != nil { reload() }
             else if let detail, detail.expense.isDeleted || detail.expense.isFault { self.detail = nil }
         }
+    }
+
+    private var totalsSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(preparingRows ? "Loading…" : "\(rows.count) \(rows.count == 1 ? "transaction" : "transactions")")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Text(baseCurrency)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    if filter.type == nil || filter.type == TRANS_TYPE_INCOME {
+                        summaryMetric(title: "Income", value: totals.income, tint: .green)
+                    }
+                    if filter.type == nil || filter.type == TRANS_TYPE_EXPENSE {
+                        summaryMetric(title: "Expense", value: totals.expense, tint: .primary)
+                    }
+                    if filter.type == nil {
+                        summaryMetric(title: "Net", value: totals.netCashFlow, tint: .primary)
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    if filter.type == nil {
+                        summaryMetric(title: "Net", value: totals.netCashFlow, tint: .primary)
+                        Divider().frame(height: 30)
+                    }
+                    if filter.type == nil || filter.type == TRANS_TYPE_INCOME {
+                        summaryMetric(title: "Income", value: totals.income, tint: .green)
+                    }
+                    if filter.type == nil {
+                        Divider().frame(height: 30)
+                    }
+                    if filter.type == nil || filter.type == TRANS_TYPE_EXPENSE {
+                        summaryMetric(title: "Expense", value: totals.expense, tint: .primary)
+                    }
+                }
+            }
+
+            if !preparingRows && (totals.income == nil || totals.expense == nil) {
+                Label("Some transactions need an amount or exchange rate before totals are available.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if totals.excludedUnknownTypes > 0 {
+                Label("\(totals.excludedUnknownTypes) transactions have an unknown type and are excluded.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if totals.estimatedConversionCount > 0 {
+                Label("\(totals.estimatedConversionCount) use estimated exchange rates from another date.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .expenseSummarySurface(cornerRadius: 20, reflectsMotion: false)
+    }
+
+    private func summaryMetric(title: String, value: Decimal?, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(displayTotalLabel(value))
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .accessibilityLabel(totalLabel(value))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var activeFilterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if let type = filter.type {
+                    filterChip(type.capitalized) { filter.type = nil }
+                }
+                if let category = filter.category {
+                    filterChip(categoryName(for: category)) { filter.category = nil }
+                }
+                if filter.startDay != nil || filter.endDay != nil {
+                    let dateText: String = {
+                        switch (filter.startDay, filter.endDay) {
+                        case let (start?, end?):
+                            return "\(start.formatted(date: .abbreviated, time: .omitted)) – \(end.formatted(date: .abbreviated, time: .omitted))"
+                        case let (start?, nil):
+                            return "From \(start.formatted(date: .abbreviated, time: .omitted))"
+                        case let (nil, end?):
+                            return "Through \(end.formatted(date: .abbreviated, time: .omitted))"
+                        case (nil, nil):
+                            return ""
+                        }
+                    }()
+                    filterChip(dateText) {
+                        filter.startDay = nil
+                        filter.endDay = nil
+                    }
+                }
+                if let currency = filter.currency {
+                    filterChip(currency) { filter.currency = nil }
+                }
+                if filter.minimumAmount != nil || filter.maximumAmount != nil {
+                    let minText = filter.minimumAmount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "0"
+                    let maxText = filter.maximumAmount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "∞"
+                    filterChip("\(minText)–\(maxText)") {
+                        filter.minimumAmount = nil
+                        filter.maximumAmount = nil
+                    }
+                }
+                Button("Clear all") {
+                    let search = filter.search
+                    filter = TransactionHistoryFilter(search: search)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+
+    private func filterChip(_ title: String, onRemove: @escaping () -> Void) -> some View {
+        Button(action: onRemove) {
+            HStack(spacing: 5) {
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Remove \(title) filter")
     }
 
     @ViewBuilder private var bottomActions: some View {
@@ -391,6 +605,7 @@ struct TransactionHistoryView: View {
         rebuildingDisplayRows = true
         allRows = []
         rows = []
+        daySections = []
         totals = HistoryFilteredTotals(income: nil, expense: nil, netCashFlow: nil)
         let work = Task.detached(priority: .userInitiated) { () -> [HistoryRow]? in
             var result: [HistoryRow] = []
@@ -421,31 +636,80 @@ struct TransactionHistoryView: View {
         let snapshot = allRows
         let requestedFilter = filter
         let calendar = calendarAnchor.calendar
+        let today = calendarAnchor.day
         filterTask = Task {
             if debounce {
                 do { try await Task.sleep(for: .milliseconds(150)) }
                 catch { return }
             }
             guard !Task.isCancelled else { return }
-            let work = Task.detached(priority: .userInitiated) { () -> ([HistoryRow], HistoryFilteredTotals)? in
+            let work = Task.detached(priority: .userInitiated) { () -> ([HistoryRow], [HistoryDaySection], HistoryFilteredTotals)? in
                 var matches: [HistoryRow] = []
                 for row in snapshot {
                     guard !Task.isCancelled else { return nil }
                     if requestedFilter.matches(row.record, calendar: calendar) { matches.append(row) }
                 }
+                var sections: [HistoryDaySection] = []
+                var currentDay: Date?
+                var currentRows: [HistoryRow] = []
+                func sectionNet(_ items: [HistoryRow]) -> Decimal? {
+                    let computed = HistoryFilteredTotals.compute(items.map { (type: $0.record.type, amount: $0.baseAmount) })
+                    return items.contains(where: { $0.record.type == TRANS_TYPE_INCOME || $0.record.type == TRANS_TYPE_EXPENSE })
+                        ? computed.netCashFlow : nil
+                }
+                for row in matches {
+                    guard !Task.isCancelled else { return nil }
+                    let rowDay = row.record.occurredOn.map { calendar.startOfDay(for: $0) }
+                    if currentRows.isEmpty {
+                        currentDay = rowDay
+                        currentRows = [row]
+                    } else if rowDay == currentDay {
+                        currentRows.append(row)
+                    } else {
+                        sections.append(HistoryDaySection(
+                            day: currentDay,
+                            title: LedgerDayFormatter.title(for: currentDay, today: today, calendar: calendar),
+                            netTotal: sectionNet(currentRows),
+                            rows: currentRows
+                        ))
+                        currentDay = rowDay
+                        currentRows = [row]
+                    }
+                }
+                if !currentRows.isEmpty {
+                    sections.append(HistoryDaySection(
+                        day: currentDay,
+                        title: LedgerDayFormatter.title(for: currentDay, today: today, calendar: calendar),
+                        netTotal: sectionNet(currentRows),
+                        rows: currentRows
+                    ))
+                }
                 let totals = HistoryFilteredTotals.compute(matches.map { (type: $0.record.type, amount: $0.baseAmount) },
                     estimatedCount: matches.filter(\.usesEstimatedConversion).count)
-                return (matches, totals)
+                return (matches, sections, totals)
             }
             let result = await withTaskCancellationHandler {
                 await work.value
             } onCancel: { work.cancel() }
             guard !Task.isCancelled, filterGeneration == generation, let result else { return }
             rows = result.0
-            totals = result.1
+            daySections = result.1
+            totals = result.2
             preparingRows = false
             selection.formIntersection(Set(rows.map(\.id)))
         }
+    }
+
+    private func dayTotalLabel(_ value: Decimal?) -> String? {
+        guard let value else { return nil }
+        let sign = value > 0 ? "+" : value < 0 ? "−" : ""
+        let magnitude = value < 0 ? -value : value
+        return "\(sign)\(Money.display(magnitude, currency: baseCurrency, compact: compactAmounts))"
+    }
+
+    private func displayTotalLabel(_ value: Decimal?) -> String {
+        if preparingRows { return "…" }
+        return value.map { Money.display($0, currency: baseCurrency, compact: compactAmounts) } ?? "Unavailable"
     }
 
     private func totalLabel(_ value: Decimal?) -> String {
@@ -511,55 +775,109 @@ private struct HistoryDetailSheet: View {
 
 private struct HistoryTransactionRow: View {
     let row: HistoryRow
-    @AppStorage(CategoryCatalog.storageKey) private var categoryData = Data()
-    private var category: ExpenseCategory? {
-        CategoryCatalog.decode(categoryData).first { $0.id == row.record.category }
-    }
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 12) {
-                categoryIcon
-                transactionDescription.fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                transactionAmounts(alignment: .trailing).fixedSize(horizontal: true, vertical: false)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 12) {
-                    categoryIcon
-                    transactionDescription
-                }
-                transactionAmounts(alignment: .leading)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 4)
-        .foregroundStyle(.primary)
-        .accessibilityElement(children: .combine)
+    let category: ExpenseCategory?
+    let isEditing: Bool
+    let onSelect: () -> Void
+    let onCategory: (String) -> Void
+    @Environment(\.appAccentColor) private var accentColor
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var categoryName: String {
+        if let category { return category.name }
+        return row.record.category.isEmpty ? "Uncategorized" : getTransTagTitle(transTag: row.record.category)
     }
 
-    private var categoryIcon: some View {
-        Image(systemName: category?.symbol ?? transactionSymbol(for: row.record.category))
-            .font(.title3).foregroundStyle(.tint).frame(width: 30)
-            .accessibilityHidden(true)
+    private var categorySymbol: String {
+        category?.symbol ?? transactionSymbol(for: row.record.category)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if isEditing {
+                categoryBadge
+                rowContent
+            } else {
+                Button {
+                    onCategory(row.record.category)
+                } label: {
+                    categoryBadge
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Filter by \(categoryName)")
+                .accessibilityHint("Shows only transactions in \(categoryName)")
+
+                Button(action: onSelect) {
+                    rowContent
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.primary)
+            }
+        }
+        .foregroundStyle(.primary)
+    }
+
+    private var categoryBadge: some View {
+        Image(systemName: categorySymbol)
+            .font(.body.weight(.medium))
+            .foregroundStyle(accentColor)
+            .frame(width: 40, height: 40)
+            .background(accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var rowContent: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                transactionDescription
+                transactionAmounts(alignment: .leading)
+            }
+        } else {
+            HStack(alignment: .center, spacing: 10) {
+                transactionDescription
+                Spacer(minLength: 4)
+                transactionAmounts(alignment: .trailing)
+                    .layoutPriority(1)
+            }
+        }
     }
 
     private var transactionDescription: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(row.record.title.isEmpty ? "Untitled Transaction" : row.record.title).font(.headline)
-            Text(category?.name ?? getTransTagTitle(transTag: row.record.category)).font(.caption).foregroundStyle(.secondary)
-            if let date = row.record.occurredOn { Text(date, format: .dateTime.day().month().year()).font(.caption).foregroundStyle(.secondary) }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(row.record.title.isEmpty ? "Untitled Transaction" : row.record.title)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            HStack(spacing: 4) {
+                Text(categoryName)
+                if let method = row.record.paymentMethod {
+                    Text("·")
+                    Text(method.title)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func transactionAmounts(alignment: HorizontalAlignment) -> some View {
-        VStack(alignment: alignment, spacing: 4) {
+        VStack(alignment: alignment, spacing: 2) {
             Text("\(row.record.type == TRANS_TYPE_INCOME ? "+" : row.record.type == TRANS_TYPE_EXPENSE ? "−" : "")\(row.originalLabel)")
-                .font(.subheadline.weight(.semibold))
-            Text(row.record.type.capitalized).font(.caption).foregroundStyle(.secondary)
-            if let converted = row.convertedLabel { Text(converted).font(.caption).foregroundStyle(.secondary) }
+                .font(.body.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(row.record.type == TRANS_TYPE_INCOME ? Color.green : Color.primary)
+            if let converted = row.convertedLabel {
+                Text(converted)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

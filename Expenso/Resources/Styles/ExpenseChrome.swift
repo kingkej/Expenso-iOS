@@ -181,20 +181,12 @@ extension EnvironmentValues {
     @Entry var motionReflectionsAllowed = true
 }
 
-/// Explicit row contrast survives the sheet's transition from floating to expanded.
-/// Content uses frosted material, not the interactive glass reserved for controls.
+/// Explicit opaque row contrast survives sheet transitions without stacking blur on content rows.
 private struct ExpenseFormRowSurface: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        if reduceTransparency || contrast == .increased {
-            Rectangle().fill(Color(uiColor: contrast == .increased ? .systemGray5 : .systemGray6))
-        } else {
-            Rectangle()
-                .fill(.regularMaterial)
-                .overlay { Color(uiColor: .systemGray6).opacity(0.65) }
-        }
+        Rectangle().fill(Color(uiColor: contrast == .increased ? .systemGray5 : .secondarySystemGroupedBackground))
     }
 }
 

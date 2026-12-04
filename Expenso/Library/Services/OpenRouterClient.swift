@@ -30,17 +30,64 @@ public struct OpenRouterModel: Codable, Sendable, Equatable, Identifiable {
         public let prompt: String
         public let completion: String
     }
+    public struct Architecture: Codable, Sendable, Equatable {
+        public let modality: String?
+        public let inputModalities: [String]
+        public let outputModalities: [String]
+        enum CodingKeys: String, CodingKey {
+            case modality
+            case inputModalities = "input_modalities"
+            case outputModalities = "output_modalities"
+        }
+        public init(modality: String? = nil, inputModalities: [String] = [], outputModalities: [String] = []) {
+            self.modality = modality
+            self.inputModalities = inputModalities
+            self.outputModalities = outputModalities
+        }
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            modality = try container.decodeIfPresent(String.self, forKey: .modality)
+            inputModalities = try container.decodeIfPresent([String].self, forKey: .inputModalities) ?? []
+            outputModalities = try container.decodeIfPresent([String].self, forKey: .outputModalities) ?? []
+        }
+    }
     public let id: String
     public let name: String
     public let pricing: Pricing
     public let supportedParameters: [String]
-    enum CodingKeys: String, CodingKey { case id, name, pricing; case supportedParameters = "supported_parameters" }
+    public let architecture: Architecture?
+    enum CodingKeys: String, CodingKey { case id, name, pricing, architecture; case supportedParameters = "supported_parameters" }
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         pricing = try container.decode(Pricing.self, forKey: .pricing)
         supportedParameters = try container.decodeIfPresent([String].self, forKey: .supportedParameters) ?? []
+        architecture = try container.decodeIfPresent(Architecture.self, forKey: .architecture)
+    }
+    public var supportsChatTools: Bool {
+        supportedParameters.contains("tools") && supportedParameters.contains("tool_choice")
+    }
+    public var supportsImageInput: Bool {
+        guard let architecture else { return false }
+        let modalityParts = architecture.modality?.components(separatedBy: "->")
+        let acceptsImage: Bool
+        if !architecture.inputModalities.isEmpty {
+            acceptsImage = architecture.inputModalities.contains("image")
+        } else {
+            acceptsImage = modalityParts?.first?.contains("image") == true
+        }
+        guard acceptsImage else { return false }
+        if !architecture.outputModalities.isEmpty {
+            return architecture.outputModalities.contains("text")
+        }
+        if let outputPart = modalityParts?.dropFirst().first {
+            return outputPart.contains("text")
+        }
+        return true
+    }
+    public var supportsImageImport: Bool {
+        supportsImageInput && supportedParameters.contains("response_format")
     }
     /// Catalog prices are USD per token; display labels are USD per million tokens.
     public var priceLabel: String {
@@ -74,11 +121,18 @@ enum OpenRouterError: LocalizedError, Sendable, Equatable {
     }
 }
 
+public struct OpenRouterModelCatalog: Sendable, Equatable {
+    public let chatModels: [OpenRouterModel]
+    public let imageModels: [OpenRouterModel]
+}
+
 /// Transport only: tools are descriptions, never executed here. No ledger or key persistence.
 actor OpenRouterClient {
     static let shared = OpenRouterClient()
     static let defaultModelID = "openai/gpt-5-mini"
+    static let defaultImageModelID = "google/gemini-3-flash-preview"
     private static let maximumResponseBytes = 1_048_576
+    private static let maximumCatalogResponseBytes = 4_194_304
     private static let maximumRequestBytes = 131_072
     private let session: URLSession
 
@@ -172,20 +226,30 @@ actor OpenRouterClient {
     }
 
     func models() async throws -> [OpenRouterModel] {
+        try await modelCatalog().chatModels
+    }
+
+    func imageModels() async throws -> [OpenRouterModel] {
+        try await modelCatalog().imageModels
+    }
+
+    func modelCatalog() async throws -> OpenRouterModelCatalog {
         var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/models")!)
         request.httpMethod = "GET"
-        let data = try await response(for: request)
+        let data = try await response(for: request, maximumBytes: Self.maximumCatalogResponseBytes)
         let catalog: Catalog
         do { catalog = try JSONDecoder().decode(Catalog.self, from: data) }
         catch { throw OpenRouterError.malformed }
         var seen = Set<String>()
-        return catalog.data.filter { model in
-            !model.id.isEmpty && model.supportedParameters.contains("tools") &&
-                model.supportedParameters.contains("tool_choice") && seen.insert(model.id).inserted
-        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let unique = catalog.data.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return OpenRouterModelCatalog(
+            chatModels: unique.filter(\.supportsChatTools),
+            imageModels: unique.filter(\.supportsImageImport)
+        )
     }
 
-    private func response(for request: URLRequest) async throws -> Data {
+    private func response(for request: URLRequest, maximumBytes: Int = maximumResponseBytes) async throws -> Data {
         do {
             try Task.checkCancellation()
             let (bytes, response) = try await session.bytes(for: request)
@@ -197,10 +261,10 @@ actor OpenRouterClient {
             case 429: throw OpenRouterError.rateLimited
             default: throw OpenRouterError.unavailable
             }
-            guard response.expectedContentLength <= Self.maximumResponseBytes else { throw OpenRouterError.malformed }
+            guard response.expectedContentLength <= Int64(maximumBytes) else { throw OpenRouterError.malformed }
             var data = Data()
             for try await byte in bytes {
-                guard data.count < Self.maximumResponseBytes else { throw OpenRouterError.malformed }
+                guard data.count < maximumBytes else { throw OpenRouterError.malformed }
                 data.append(byte)
             }
             try Task.checkCancellation()

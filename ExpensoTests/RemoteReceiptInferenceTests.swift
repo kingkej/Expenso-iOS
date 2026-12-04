@@ -245,17 +245,25 @@ struct RemoteReceiptInferenceTests {
         #expect(result.transactions[0].category == nil)
     }
 
-    @Test func serviceUsesDedicatedModelAndNoLedgerContext() async throws {
+    @Test func serviceUsesSelectedImageModelAndNoLedgerContext() async throws {
         let expected = reply(row)
-        let service = RemoteReceiptInference { key, model, messages, image in
-            #expect(key == "fixture-only" && model == "google/gemini-2.5-flash")
+        let defaultService = RemoteReceiptInference { key, model, messages, image in
+            #expect(key == "fixture-only" && model == RemoteReceiptInference.defaultModelID)
             #expect(image == Data([0xff, 0xd8, 0xff, 0xd9]))
             #expect(messages.count == 2 && messages.last?.role == "user")
             #expect(messages.first?.content?.contains("balances") == true)
             return expected
         }
-        let result = try await service.extract(imageData: jpeg, apiKey: "fixture-only", categories: CategoryCatalog.defaults)
-        #expect(result.transactions.count == 1)
+        let defaultResult = try await defaultService.extract(imageData: jpeg, apiKey: "fixture-only", categories: CategoryCatalog.defaults)
+        #expect(defaultResult.transactions.count == 1)
+
+        let customService = RemoteReceiptInference { key, model, _, _ in
+            #expect(key == "fixture-only" && model == "anthropic/claude-haiku-4.5")
+            return expected
+        }
+        let customResult = try await customService.extract(imageData: jpeg, apiKey: "fixture-only",
+            categories: CategoryCatalog.defaults, model: "anthropic/claude-haiku-4.5")
+        #expect(customResult.transactions.count == 1)
     }
 
     @MainActor @Test func preparationResizesAndDoesNotUpload() async throws {

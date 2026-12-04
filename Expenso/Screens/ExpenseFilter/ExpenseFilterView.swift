@@ -10,6 +10,7 @@ import CoreData
 
 struct ExpenseFilterView: View {
     @AppStorage(CategoryCatalog.storageKey) private var categoryData = Data()
+    @State private var categoriesByID: [String: ExpenseCategory] = Dictionary(uniqueKeysWithValues: CategoryCatalog.load().map { ($0.id, $0) })
     
     @Environment(\.dismiss) private var dismiss
     @State private var filter: ExpenseCDFilterTime
@@ -34,7 +35,7 @@ struct ExpenseFilterView: View {
                 if let isIncome {
                     InsightsContentView(initialPeriod: insightsPeriod, initialKind: isIncome ? .income : .expense)
                 } else {
-                    ScrollView(showsIndicators: false) {
+                    ScrollView {
                         VStack(spacing: 16) {
                             if let tag = categTag {
                                 Text(window.label).font(.caption).foregroundStyle(.secondary)
@@ -42,14 +43,14 @@ struct ExpenseFilterView: View {
                                     ExpenseModelView(isIncome: true, filter: filter, categTag: tag, window: window)
                                     ExpenseModelView(isIncome: false, filter: filter, categTag: tag, window: window)
                                 }.frame(maxWidth: .infinity)
-                                ExpenseFilterTransList(filter: filter, tag: tag, window: window)
+                                ExpenseFilterTransList(filter: filter, tag: tag, window: window, categoriesByID: categoriesByID)
                             }
                         }
                         .padding(16)
                     }
                     .background(Color(uiColor: .systemGroupedBackground))
                     .expenseScreenChrome()
-                    .navigationTitle(categTag.map { tag in CategoryCatalog.decode(categoryData).first { $0.id == tag }?.name ?? tag } ?? "Transactions")
+                    .navigationTitle(categTag.map { tag in categoriesByID[tag]?.name ?? tag } ?? "Transactions")
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -70,6 +71,12 @@ struct ExpenseFilterView: View {
                 }
             }
         }
+        .onAppear {
+            categoriesByID = Dictionary(uniqueKeysWithValues: CategoryCatalog.decode(categoryData).map { ($0.id, $0) })
+        }
+        .onChange(of: categoryData) { _, data in
+            categoriesByID = Dictionary(uniqueKeysWithValues: CategoryCatalog.decode(data).map { ($0.id, $0) })
+        }
         .ledgerCalendarRefresh($calendarAnchor)
     }
     private var insightsPeriod: InsightsPeriod {
@@ -86,14 +93,17 @@ struct ExpenseFilterTransList: View {
     var tag: String?
     var currentFilter: ExpenseCDFilterTime
     let window: ExpenseCalendarWindow
+    let categoriesByID: [String: ExpenseCategory]
     var fetchRequest: FetchRequest<ExpenseCD>
     var expense: FetchedResults<ExpenseCD> { fetchRequest.wrappedValue }
     @State private var transactionSheet: TransactionSheet?
     
-    init(isIncome: Bool? = nil, filter: ExpenseCDFilterTime, tag: String? = nil, window: ExpenseCalendarWindow? = nil) {
+    init(isIncome: Bool? = nil, filter: ExpenseCDFilterTime, tag: String? = nil, window: ExpenseCalendarWindow? = nil,
+         categoriesByID: [String: ExpenseCategory] = [:]) {
         self.currentFilter = filter
         self.isIncome = isIncome
         self.tag = tag
+        self.categoriesByID = categoriesByID
         let resolvedWindow = window ?? ExpenseCalendarWindow(filter: filter)
         self.window = resolvedWindow
         let sortDescriptor = NSSortDescriptor(key: "occuredOn", ascending: false)
@@ -121,7 +131,8 @@ struct ExpenseFilterTransList: View {
                     description: Text("There are no transactions for this period."))
             }
             ForEach(self.fetchRequest.wrappedValue) { expenseObj in
-                ExpenseTransView(expenseObj: expenseObj, currentFilter: currentFilter) {
+                ExpenseTransView(expenseObj: expenseObj, currentFilter: currentFilter,
+                    category: categoriesByID[expenseObj.tag ?? ""]) {
                     transactionSheet = .details(expenseObj)
                 } onCategory: { tag in
                     transactionSheet = .category(tag)

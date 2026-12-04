@@ -68,6 +68,7 @@ struct OpenRouterSettingsTests {
         defer { fixture.dispose() }
         #expect(fixture.settings.provider == .onDevice && !fixture.settings.hasKey && !fixture.settings.allowsRemoteData)
         #expect(fixture.settings.modelID == OpenRouterClient.defaultModelID)
+        #expect(fixture.settings.imageModelID == OpenRouterClient.defaultImageModelID)
         #expect(throws: OpenRouterSettingsError.self) { try fixture.settings.credentials() }
         try fixture.settings.save(key: "", model: OpenRouterClient.defaultModelID, consent: false, provider: .onDevice)
         #expect(fixture.key.value == nil)
@@ -136,6 +137,31 @@ struct OpenRouterSettingsTests {
         }
         #expect(fixture.settings.revision == revision && fixture.settings.modelID == OpenRouterClient.defaultModelID)
         #expect(fixture.defaults.string(forKey: OpenRouterSettings.modelKey) == OpenRouterClient.defaultModelID)
+    }
+
+    @Test("Image model persists independently, validates input, and updates revision")
+    func imageModelSelection() throws {
+        let fixture = try ChatSettingsFixture()
+        defer { fixture.dispose() }
+        try fixture.enable()
+        let revision = fixture.settings.revision
+        try fixture.settings.save(key: "", model: "openai/gpt-4.1-mini", imageModel: "google/gemini-3-flash-preview",
+            consent: true, provider: .openRouter)
+        #expect(fixture.settings.modelID == "openai/gpt-4.1-mini")
+        #expect(fixture.settings.imageModelID == "google/gemini-3-flash-preview")
+        #expect(fixture.settings.revision != revision)
+        let reloaded = OpenRouterSettings(defaults: fixture.defaults, keychain: fixture.key)
+        #expect(reloaded.modelID == "openai/gpt-4.1-mini")
+        #expect(reloaded.imageModelID == "google/gemini-3-flash-preview")
+        let validRevision = fixture.settings.revision
+        for invalid in ["", "bad model", String(repeating: "a", count: 257)] {
+            #expect(throws: OpenRouterSettingsError.self) {
+                try fixture.settings.save(key: "", model: "openai/gpt-4.1-mini", imageModel: invalid,
+                    consent: true, provider: .openRouter)
+            }
+        }
+        #expect(fixture.settings.imageModelID == "google/gemini-3-flash-preview")
+        #expect(fixture.settings.revision == validRevision)
     }
 
     @Test("Disabling remote access selects local, blocks credentials and optionally removes the key", arguments: [false, true])
