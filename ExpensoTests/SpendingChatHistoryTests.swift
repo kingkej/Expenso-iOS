@@ -34,7 +34,8 @@ struct SpendingChatHistoryTests {
     func roundTrip() throws {
         try withFile { url in
             let evidence = SpendingEvidence(report: report())
-            let message = SpendingChatMessage(role: .assistant, text: "Rental evidence", reports: [evidence])
+            let quarterlyReports = [evidence] + (0..<3).map { _ in SpendingEvidence(report: report()) }
+            let message = SpendingChatMessage(role: .assistant, text: "Rental evidence", reports: quarterlyReports)
             let saved = conversation(provider: .openRouter, messages: [
                 .init(role: .user, text: "How much rent?", reports: []), message])
             let store = SpendingChatHistoryStore(fileURL: url)
@@ -44,7 +45,7 @@ struct SpendingChatHistoryTests {
             #expect(result.id == saved.id && result.provider == .openRouter)
             #expect(result.createdAt == saved.createdAt && result.updatedAt == saved.updatedAt)
             #expect(result.messages.map(\.id) == saved.messages.map(\.id))
-            #expect(result.messages.last?.reports.first?.id == evidence.id)
+            #expect(result.messages.last?.reports.map(\.id) == quarterlyReports.map(\.id))
             let restoredReport = try #require(result.messages.last?.reports.first?.report)
             #expect(try restoredReport.json() == evidence.report.json())
             #expect(result.title == "How much rent?" && result.preview == "Rental evidence")

@@ -27,9 +27,10 @@ struct SpendingExplorationTests {
             categoryDefaults: defaults, classifications: metadata), defaults, name)
     }
 
-    private func page(_ store: SpendingDataStore, offset: Int = 0, limit: Int = 40,
+    private func page(_ store: SpendingDataStore, startDate: String = "", endDate: String = "",
+                      kind: String = "all", offset: Int = 0, limit: Int = 40,
                       category: String = "all", search: String = "") throws -> SpendingTransactionPage {
-        try store.listTransactions(startDate: "", endDate: "", kind: "all", category: category,
+        try store.listTransactions(startDate: startDate, endDate: endDate, kind: kind, category: category,
             search: search, offset: offset, limit: limit)
     }
 
@@ -70,8 +71,17 @@ struct SpendingExplorationTests {
         #expect(result.transactions.first { $0.untrustedTitle == "Exact expense" }?.usesEstimatedConversion == false)
         let selected = try store.reportSelected(ids: [estimated.id])
         #expect(selected.estimatedConversionCount == 1 && selected.selectionCount == 1)
+        #expect(selected.excludedUnknownTypeCount == 0 && selected.excludedInvalidAmountCount == 0)
         #expect(selected.topTransactions.first?.usesEstimatedConversion == true)
         #expect(selected.topTransactions.first?.requestedRateDate == "2026-10-01")
+        for ids in [[], [estimated.id]] {
+            let scoped = try store.reportSelected(ids: ids, startDate: "", endDate: "", kind: "all")
+            #expect(scoped.startDate.isEmpty && scoped.endDate.isEmpty && scoped.rangeLabel == "All time" && scoped.kind == "all")
+            #expect(scoped.selectionCount == ids.count && scoped.matchingCount == ids.count)
+            #expect(scoped.excludedUnknownTypeCount == 1 && scoped.excludedInvalidAmountCount == 1)
+            #expect(scoped.estimatedConversionCount == ids.count && scoped.totalIncome == "0")
+            #expect(scoped.totalExpense == (ids.isEmpty ? "0" : "800"))
+        }
         let exactOnly = try store.report(startDate: "", endDate: "", kind: "expense", category: "all", search: "Exact expense")
         #expect(exactOnly.estimatedConversionCount == 0 && !exactOnly.dataUsageNotice.contains("estimated conversions"))
     }
@@ -139,6 +149,72 @@ struct SpendingExplorationTests {
         #expect(!ledger.context.hasChanges && travel.tag == "travel" && housing.tag == "housing")
         #expect(throws: SpendingReportError.self) { try store.reportSelected(ids: [rows[0].id, rows[0].id]) }
         #expect(throws: SpendingReportError.self) { try store.reportSelected(ids: [rows[0].id, "unknown"]) }
+    }
+
+    @Test("Scoped totals require every page of the exact range and reject tokens from other dates or kinds")
+    func scopedSelection() throws {
+        let (ledger, store, defaults, name) = try fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let start = "2026-10-01", end = "2026-10-02"
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        for (day, hour, amount, kind) in [
+            (1, 0, "0.10", "expense"), (2, 23, "0.20", "expense"),
+            (2, 12, "1", "income"), (3, 0, "2", "expense"),
+            (1, 0, "-1", "expense"), (2, 0, "1", "unknown")
+        ] {
+            let row = try ledger.transaction(amount: amount, currency: "RUB", type: kind)
+            let date: Date = try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: day, hour: hour)))
+            row.occuredOn = date
+        }
+        try ledger.context.save()
+        func selected(_ ids: [String]) throws -> SpendingReport {
+            try store.reportSelected(ids: ids, startDate: start, endDate: end, kind: "expense")
+        }
+        let all = try page(store).transactions
+        let outsideDate = try #require(all.first { $0.amount == "2" }?.id)
+        let income = try #require(all.first { $0.kind == "income" }?.id)
+        _ = try page(store, startDate: start, endDate: end, kind: "expense", search: "Fixture")
+        #expect(throws: SpendingReportError.self) { try selected([]) }
+
+        let first = try page(store, startDate: start, endDate: end, kind: "expense", limit: 1)
+        #expect(throws: SpendingReportError.self) { try selected(first.transactions.map(\.id)) }
+        let second = try page(store, startDate: start, endDate: end, kind: "expense", offset: try #require(first.nextOffset))
+        let ids = (first.transactions + second.transactions).map(\.id)
+        let report = try selected(ids)
+        #expect(report.startDate == start && report.endDate == end && report.kind == "expense")
+        #expect(report.rangeLabel == "\(start) through \(end), inclusive" && report.timeZone == calendar.timeZone.identifier)
+        #expect(report.matchingCount == 2 && report.selectionCount == 2 && report.totalExpense == "0.3")
+        #expect(report.excludedUnknownTypeCount == 1 && report.excludedInvalidAmountCount == 1)
+        #expect(throws: SpendingReportError.self) { try selected(ids + [outsideDate]) }
+        #expect(throws: SpendingReportError.self) { try selected([income]) }
+        #expect(throws: SpendingReportError.self) { try selected(["unknown"]) }
+    }
+
+    @Test("A scoped page with no valid transactions retains its exclusions even for an empty selection")
+    func scopedEmptySelection() throws {
+        let (ledger, store, defaults, name) = try fixture()
+        defer { defaults.removePersistentDomain(forName: name) }
+        _ = try ledger.transaction(amount: "1", currency: "RUB", type: "unknown")
+        let invalid = try ledger.transaction(amount: "1", currency: "RUB")
+        invalid.amountText = "unreadable"
+        let income = try ledger.transaction(amount: "1", currency: "RUB", type: "income")
+        income.amountText = "unreadable"
+        let outside = try ledger.transaction(amount: "1", currency: "RUB", type: "unknown")
+        outside.occuredOn = .distantPast
+        try ledger.context.save()
+        let start = "2026-01-01", end = "2026-12-31"
+        let result = try page(store, startDate: start, endDate: end, kind: "expense")
+        #expect(result.transactions.isEmpty)
+        func selected() throws -> SpendingReport {
+            try store.reportSelected(ids: [], startDate: start, endDate: end, kind: "expense")
+        }
+        let report = try selected()
+        #expect(report.selectionCount == 0 && report.matchingCount == 0 && report.totalExpense == "0")
+        #expect(report.excludedUnknownTypeCount == 1 && report.excludedInvalidAmountCount == 1)
+        #expect(report.candidateCount == 3 && report.skippedOtherKindCount == 1 && report.estimatedConversionCount == 0)
+        invalid.amountText = "1"
+        #expect(throws: SpendingReportError.self) { try selected() }
     }
 
     @Test("Changed or deleted selections fail atomically instead of producing misleading partial totals", arguments: ["amount", "title", "deleted"])

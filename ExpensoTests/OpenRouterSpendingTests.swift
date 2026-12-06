@@ -28,6 +28,22 @@ private final class ChatSettingsFixture {
     func dispose() { defaults.removePersistentDomain(forName: name) }
 }
 
+// These fixtures exercise the open-ended investigation after the provider has chosen it.
+@available(iOS 26, *)
+@MainActor
+private func explorationChat(settings: OpenRouterSettings, store: SpendingDataStore,
+                             complete: @escaping (String, String, [OpenRouterMessage], Bool) async throws -> OpenRouterMessage) -> OpenRouterSpendingChatModel {
+    OpenRouterSpendingChatModel(settings: settings, store: store) { key, model, messages, stage in
+        if stage == .route { return toolReply("explore_spending", "{}") }
+        try #require(stage == nil)
+        return try await complete(key, model, messages, true)
+    }
+}
+
+private func toolReply(_ name: String, _ arguments: String, content: String? = nil) -> OpenRouterMessage {
+    .init(role: "assistant", content: content, tool_calls: [.init(id: "fixture-call", function: .init(name: name, arguments: arguments))])
+}
+
 @Suite("Chat configuration — mocked secure storage")
 @MainActor
 struct OpenRouterSettingsTests {
@@ -108,7 +124,7 @@ struct OpenRouterSettingsTests {
         #expect(settings.modelID == "example/previous-model")
         let ledger = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: settings,
+        let model = explorationChat(settings: settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, _ in
                 calls += 1
                 return .init(role: "assistant", content: "Ready to help.")
@@ -220,7 +236,7 @@ struct OpenRouterSpendingTests {
         let originals = [rent, repair, utilities, old, undated].map(LedgerRecord.init)
         var calls = 0
         var model: OpenRouterSpendingChatModel!
-        model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 calls += 1
@@ -282,7 +298,7 @@ struct OpenRouterSpendingTests {
         }
         try ledger.context.save()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, _ in
                 calls += 1
                 let system = try #require(messages.first?.content)
@@ -319,7 +335,7 @@ struct OpenRouterSpendingTests {
         try ledger.context.save()
         let originals = [valid, unknown, invalid].map(LedgerRecord.init)
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, _ in
                 calls += 1
                 let system = try #require(messages.first?.content)
@@ -360,7 +376,7 @@ struct OpenRouterSpendingTests {
         try ledger.context.save()
         let originals = [rent, other, housing].map(LedgerRecord.init)
         var requests: [[OpenRouterMessage]] = []
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools) // Automatic tools remain available, not forced, on every round.
                 requests.append(messages)
@@ -407,6 +423,152 @@ struct OpenRouterSpendingTests {
     }
 
     @available(iOS 26, *)
+    @Test("Annual purpose totals use every page in the planned year and only current matching expense IDs", arguments: [false, true])
+    func annualAirfare(_ noMatches: Bool) async throws {
+        let fixture = try ChatSettingsFixture()
+        defer { fixture.dispose() }
+        try fixture.enable()
+        let ledger = try CurrencyTestStore()
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.calendar = Calendar(identifier: .gregorian)
+        day.timeZone = .current
+        day.dateFormat = "yyyy-MM-dd HH:mm"
+        for (date, title, amount) in [("2026-01-01", "Airline ticket", "109.75"),
+                                      ("2026-12-31", "Авиабилет", "211.80"),
+                                      ("2025-12-31", "Outside the requested year", "300")] {
+            let row = try ledger.transaction(amount: amount, currency: "RUB")
+            row.occuredOn = day.date(from: date + " 12:00")
+            row.title = title
+        }
+        let refund = try ledger.transaction(amount: "50", currency: "RUB", type: TRANS_TYPE_INCOME)
+        refund.title = "Airline refund"
+        for _ in 0..<100 {
+            let row = try ledger.transaction(amount: "68", currency: "RUB")
+            row.title = "Train ticket"
+        }
+        try ledger.context.save()
+        let purpose = noMatches ? "ferry tickets" : "air tickets"
+        let question = noMatches ? "How many ferry tickets did I buy in 2026?" : "how much did i spent on air tickets in 2026?"
+        var offsets: [Int] = []
+        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+            store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, stage in
+                if stage == .route {
+                    #expect(!messages.contains { $0.content?.contains("Train ticket") == true })
+                    if messages.last?.content == "hi" {
+                        return toolReply("reply_to_general_message", #"{"text":"Hi! What would you like to check?"}"#)
+                    }
+                    #expect(messages.contains { $0.role == "user" && $0.content == "hi" })
+                    return toolReply("calculate_spending", #"{"queries":[{"period":"custom","startDate":"2026-01-01","endDate":"2026-12-31","kind":"expense","purpose":"\#(purpose)"}]}"#)
+                }
+                try #require(stage == .selectPage)
+                let json = try #require(messages.last?.content)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                struct Input: Decodable { let page: SpendingTransactionPage }
+                let page = try decoder.decode(Input.self, from: Data(json.utf8)).page
+                offsets.append(page.offset)
+                #expect(page.totalMatchingCount == 102)
+                #expect(!json.contains("Outside the requested year") && !json.contains("Airline refund"))
+                let ids = page.transactions.filter { !noMatches && ["Airline ticket", "Авиабилет"].contains($0.untrustedTitle) }.map(\.id)
+                let args: [String: Any] = ["ids": ids, "readNextPage": page.nextOffset != nil]
+                return toolReply("select_spending_matches", String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self),
+                                 content: "Nine airfare expenses totaling 999 RUB.")
+            }
+        model.send("hi")
+        await model.generationTask?.value
+        model.send(question)
+        await model.generationTask?.value
+        let answer = try #require(model.messages.last)
+        let report = try #require(answer.reports.last?.report)
+        #expect(offsets == [0, 100])
+        #expect(report.startDate == "2026-01-01" && report.endDate == "2026-12-31" && report.kind == "expense")
+        #expect(answer.role == .assistant && report.expenseCount == (noMatches ? 0 : 2))
+        #expect(report.totalExpense == (noMatches ? "0" : "321.55"))
+        #expect(answer.text.contains(report.totalExpense + " RUB") && answer.text.contains("\(report.expenseCount) expenses"))
+        #expect(answer.text.contains(purpose) && answer.text.contains("2026-12-31") && !answer.text.contains("Nine"))
+        #expect(!ledger.context.hasChanges)
+    }
+
+    @available(iOS 26, *)
+    @Test("A subset cannot finish on a partial page or use an aggregate in place of a selection",
+          arguments: ["stop", "overall", "foreignID"])
+    func incompleteCalculation(_ scenario: String) async throws {
+        let fixture = try ChatSettingsFixture()
+        defer { fixture.dispose() }
+        try fixture.enable()
+        let ledger = try CurrencyTestStore()
+        for _ in 0...100 { _ = try ledger.transaction(amount: "1", currency: "RUB") }
+        var pageAttempts = 0
+        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+            store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, stage in
+                if stage == .route {
+                    return toolReply("calculate_spending", #"{"queries":[{"period":"custom","startDate":"2026-01-01","endDate":"2026-12-31","kind":"expense","purpose":"air tickets"}]}"#)
+                }
+                try #require(stage == .selectPage)
+                pageAttempts += 1
+                switch scenario {
+                case "overall": return toolReply("query_spending", self.queryArguments)
+                case "foreignID": return toolReply("select_spending_matches", #"{"ids":["invented"],"readNextPage":true}"#)
+                default: return toolReply("select_spending_matches", #"{"ids":[],"readNextPage":false}"#)
+                }
+            }
+        model.send("Air tickets in 2026?")
+        await model.generationTask?.value
+        #expect(pageAttempts == 2 && model.messages.last?.role == .notice && model.currentReports.isEmpty)
+    }
+
+    @available(iOS 26, *)
+    @Test("Tool-free guesses cannot answer multilingual personal queries, and general questions require no ledger",
+          arguments: [false, true])
+    func routeWithoutLedger(_ general: Bool) async throws {
+        let fixture = try ChatSettingsFixture()
+        defer { fixture.dispose() }
+        try fixture.enable()
+        let ledger = try CurrencyTestStore()
+        let row = try ledger.transaction(amount: "123", currency: "RUB")
+        row.title = "Private airfare"; row.occuredOn = Date()
+        var calls = 0
+        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+            store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, stage in
+                try #require(stage == .route)
+                calls += 1
+                #expect(!messages.contains { $0.content?.contains("Private airfare") == true })
+                return general ? toolReply("reply_to_general_message", #"{"text":"There are 12 months in 2026."}"#)
+                    : .init(role: "assistant", content: "Vous avez acheté neuf billets.")
+            }
+        model.send(general ? "How many months are there in 2026?" : "Combien de billets d’avion ai-je achetés en 2026 ?")
+        await model.generationTask?.value
+        #expect(calls == (general ? 1 : 2))
+        #expect(model.messages.last?.role == (general ? .assistant : .notice) && model.currentReports.isEmpty)
+        if general { #expect(model.messages.last?.text == "There are 12 months in 2026.") }
+    }
+
+    @available(iOS 26, *)
+    @Test("An overall count comes directly from the requested transaction kind without sending ledger rows")
+    func overallCalculation() async throws {
+        let fixture = try ChatSettingsFixture()
+        defer { fixture.dispose() }
+        try fixture.enable()
+        let ledger = try CurrencyTestStore()
+        _ = try ledger.transaction(amount: "125.25", currency: "RUB")
+        _ = try ledger.transaction(amount: "70", currency: "RUB", type: TRANS_TYPE_INCOME)
+        var calls = 0
+        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+            store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, stage in
+                try #require(stage == .route)
+                calls += 1
+                return toolReply("calculate_spending", #"{"queries":[{"period":"allTime","startDate":"","endDate":"","kind":"expense","purpose":""}]}"#,
+                                 content: "You made nine purchases.")
+            }
+        model.send("My expenses?")
+        await model.generationTask?.value
+        let answer = try #require(model.messages.last)
+        #expect(calls == 1 && answer.text.contains("1 expense totaling 125.25 RUB"))
+        #expect(!answer.text.contains("nine") && answer.reports.first?.report.expenseCount == 1)
+    }
+
+    @available(iOS 26, *)
     @Test("General conversation can finish naturally without a ledger query")
     func naturalConversation() async throws {
         let fixture = try ChatSettingsFixture()
@@ -414,7 +576,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let ledger = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, tools in
                 #expect(tools)
                 calls += 1
@@ -441,7 +603,7 @@ struct OpenRouterSpendingTests {
         try ledger.context.save()
         var tokens: [String] = []
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 calls += 1
@@ -536,6 +698,27 @@ struct OpenRouterSpendingTests {
     }
 
     @available(iOS 26, *)
+    @Test("An unrelated completed page cannot make a partial preview a complete selection")
+    func incompletePreviewSelection() throws {
+        let ledger = try CurrencyTestStore()
+        for _ in 0..<121 {
+            let row = try ledger.transaction(amount: "1", currency: "RUB")
+            row.occuredOn = Date()
+        }
+        try ledger.context.save()
+        let collector = SpendingQueryCollector(store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB"))
+        collector.beginTurn()
+        let preview = try #require(JSONSerialization.jsonObject(with: Data(collector.recentContext().utf8)) as? [String: Any])
+        let id = try #require(try recentRows(preview).first?["id"])
+        #expect(preview["complete"] as? Bool == false)
+        let unrelated = SpendingQueryTool.Arguments(period: "allTime", startDate: "", endDate: "",
+            kind: "income", category: "all", search: "")
+        _ = collector.list(unrelated, offset: 0, limit: 100)
+        #expect(collector.selected([id]).contains("error"))
+        #expect(collector.reports.isEmpty)
+    }
+
+    @available(iOS 26, *)
     @Test("A terminal page cannot bypass unread middle pages before a selected total", arguments: [80, 100])
     func skippedMiddlePages(_ terminalOffset: Int) throws {
         let ledger = try CurrencyTestStore()
@@ -627,7 +810,7 @@ struct OpenRouterSpendingTests {
         let ledger = try CurrencyTestStore()
         _ = try ledger.transaction(amount: "125", currency: "RUB")
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 calls += 1
@@ -658,7 +841,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let ledger = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, _ in
                 calls += 1
                 if calls == 14 { return .init(role: "assistant", content: "Investigation finished.") }
@@ -679,7 +862,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let ledger = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB")) { _, _, _, tools in
                 #expect(tools)
                 calls += 1
@@ -712,7 +895,7 @@ struct OpenRouterSpendingTests {
         try types.setManual(label: "Transient stay", for: travel)
         try types.setManual(label: "Transient stay", for: housing)
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB", classifications: types)) { _, _, messages, tools in
                 #expect(tools)
                 calls += 1
@@ -763,25 +946,28 @@ struct OpenRouterSpendingTests {
         let store = try CurrencyTestStore()
         let transaction = try store.transaction(amount: "125", currency: "RUB")
         transaction.title = "Lunch"
+        transaction.occuredOn = Date()
         transaction.note = "NEVER SEND THIS NOTE"
         try store.context.save()
         let original = LedgerRecord(transaction)
+        let rankedAnswer = "Lunch, aujourd’hui, arrive en tête avec 125 RUB."
         var requests: [[OpenRouterMessage]] = []
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 requests.append(messages)
                 #expect(tools)
-                return messages.last?.role == "tool" ? .init(role: "assistant", content: "Recorded expenses: 125 RUB.") : queryPlan()
+                return messages.last?.role == "tool" ? .init(role: "assistant", content: rankedAnswer) : queryPlan()
             }
-        model.send("What did I spend?")
+        model.send("Quel achat arrive en tête et de quand date-t-il ?")
         await model.generationTask?.value
         #expect(requests.count == 2 && !model.isGenerating)
         let answer = try #require(model.messages.last)
-        #expect(answer.role == .assistant && answer.reports.count == 1)
+        #expect(answer.role == .assistant && answer.text == rankedAnswer && answer.reports.count == 1)
         #expect(answer.reports.first?.report.totalExpense == "125")
         let payload = try #require(requests.last?.last?.content)
         let report = try #require(try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
         #expect(report["totalExpense"] as? String == "125")
+        #expect(report["expenseCount"] as? Int == 1 && report["incomeCount"] as? Int == 0)
         #expect(report["topTransactions"] == nil && report["categoryTotals"] == nil)
         #expect(report["category"] == nil && report["titleSearchTerms"] == nil && report["spendingTypes"] == nil)
         let transmitted = requests.flatMap { $0 }.compactMap(\.content).joined(separator: "\n")
@@ -807,7 +993,7 @@ struct OpenRouterSpendingTests {
         try store.context.save()
         var planningRequests: [[OpenRouterMessage]] = []
         var selectedTokens: [String] = []
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 if messages.last?.role != "tool" {
@@ -858,7 +1044,7 @@ struct OpenRouterSpendingTests {
         #expect(history.upsert(saved))
         var calls = 0
         func engine() -> OpenRouterSpendingChatModel {
-            OpenRouterSpendingChatModel(settings: fixture.settings,
+            explorationChat(settings: fixture.settings,
                 store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                     calls += 1
                     #expect(tools)
@@ -911,7 +1097,7 @@ struct OpenRouterSpendingTests {
             completion: { _, _, _ in throw OpenRouterError.malformed })
         var calls = 0
         var model: SpendingChatModel!
-        let engine = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let engine = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: ledger.context, baseCurrency: "RUB",
                 categoryDefaults: fixture.defaults, classifications: classifications)) { _, _, messages, _ in
                 calls += 1
@@ -965,7 +1151,7 @@ struct OpenRouterSpendingTests {
         #expect(history.upsert(saved))
         let store = try CurrencyTestStore()
         _ = try store.transaction(amount: "125", currency: "RUB")
-        let engine = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let engine = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 if messages.last?.role != "tool" { #expect(history.delete(id: saved.id)); return queryPlan() }
@@ -994,7 +1180,7 @@ struct OpenRouterSpendingTests {
         let history = SpendingChatHistoryStore(fileURL: file)
         let store = try CurrencyTestStore()
         _ = try store.transaction(amount: "125", currency: "RUB")
-        let engine = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let engine = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 #expect(tools)
                 if messages.last?.role != "tool" { return queryPlan() }
@@ -1027,7 +1213,7 @@ struct OpenRouterSpendingTests {
         let store = try CurrencyTestStore()
         var calls = 0
         var model: OpenRouterSpendingChatModel!
-        model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, _, _ in
                 calls += 1
                 if stop { model.stop() } else { try fixture.settings.disable(removeKey: false) }
@@ -1048,7 +1234,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let store = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, _, _ in
                 calls += 1
                 return queryPlan()
@@ -1068,7 +1254,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let store = try CurrencyTestStore()
         var requests: [[OpenRouterMessage]] = []
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, _ in
                 requests.append(messages)
                 return .init(role: "assistant", tool_calls: [.init(id: "clarify", function:
@@ -1094,7 +1280,7 @@ struct OpenRouterSpendingTests {
         let store = try CurrencyTestStore()
         _ = try store.transaction(amount: "125", currency: "RUB")
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, messages, tools in
                 calls += 1
                 #expect(tools)
@@ -1116,7 +1302,7 @@ struct OpenRouterSpendingTests {
         try fixture.enable()
         let store = try CurrencyTestStore()
         var calls = 0
-        let model = OpenRouterSpendingChatModel(settings: fixture.settings,
+        let model = explorationChat(settings: fixture.settings,
             store: SpendingDataStore(context: store.context, baseCurrency: "RUB")) { _, _, _, _ in
                 calls += 1
                 return .init(role: "assistant", tool_calls: [.init(id: "clarify", function:

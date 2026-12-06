@@ -104,6 +104,208 @@ struct OpenRouterClientTests {
         #expect((payload["provider"] as? [String: Any])?["data_collection"] as? String == "deny")
     }
 
+    @Test("Conversational chat accepts a year's worth of quarterly tool calls in a single reply")
+    func quarterlyToolCalls() async throws {
+        let calls = (1...4).map { quarter in
+            OpenRouterToolCall(id: "quarter-\(quarter)", function: .init(name: "list_spending_transactions", arguments: "{}"))
+        }
+        let expected = OpenRouterMessage(role: "assistant", tool_calls: calls)
+        let fixture = RouterFixture(reply: .http(200, try completion(expected, finish: "tool_calls")))
+        defer { fixture.dispose() }
+        let response = try await fixture.client.complete(apiKey: "fixture", model: OpenRouterClient.defaultModelID,
+            messages: [.init(role: "user", content: "How much did I spend on air tickets in 2026?")],
+            requireTools: false, allowTools: true)
+        #expect(response == expected)
+    }
+
+    @Test("Assistant tool continuations replay the provider's reasoning blocks with the tool results")
+    func reasoningToolContinuation() async throws {
+        let details: [[String: Any]] = [
+            ["type": "reasoning.summary", "id": NSNull(), "summary": "Inspect the ledger.", "index": 0],
+            ["type": "reasoning.encrypted", "data": "opaque-fixture", "format": "openai-responses-v1", "index": 1]
+        ]
+        let wireMessage: [String: Any] = ["role": "assistant", "content": NSNull(), "reasoning_details": details,
+            "tool_calls": [["id": "quarter", "type": "function",
+                            "function": ["name": "list_spending_transactions", "arguments": "{}"]]]]
+        let data = try JSONSerialization.data(withJSONObject: ["choices": [["finish_reason": "tool_calls", "message": wireMessage]]])
+        let fixture = RouterFixture(reply: .http(200, data))
+        defer { fixture.dispose() }
+        let question = OpenRouterMessage(role: "user", content: "Air tickets in 2026?")
+        let reply = try await fixture.client.complete(apiKey: "fixture", model: OpenRouterClient.defaultModelID,
+            messages: [question], requireTools: false, allowTools: true)
+        _ = try await fixture.client.complete(apiKey: "fixture", model: OpenRouterClient.defaultModelID,
+            messages: [question, reply, .init(role: "tool", content: "{}", tool_call_id: "quarter")],
+            requireTools: false, allowTools: true)
+        let payload = try fixture.body(#require(fixture.requests.last))
+        let messages = try #require(payload["messages"] as? [[String: Any]])
+        #expect(messages[1]["reasoning_details"] as? NSArray == details as NSArray)
+        #expect(messages[0]["reasoning_details"] == nil && messages[2]["reasoning_details"] == nil)
+    }
+
+    @Test("Provider errors delivered in HTTP 200 take precedence over partial completions", arguments: [false, true])
+    func embeddedProviderError(_ atChoice: Bool) async throws {
+        let error: [String: Any] = ["code": 429, "message": "private provider detail"]
+        let payload: [String: Any] = atChoice
+            ? ["choices": [["finish_reason": "stop", "message": ["role": "assistant", "content": "Partial"], "error": error]]]
+            : ["error": error]
+        let fixture = RouterFixture(reply: .http(200, try JSONSerialization.data(withJSONObject: payload)))
+        defer { fixture.dispose() }
+        await #expect(throws: OpenRouterError.rateLimited) {
+            try await fixture.client.complete(apiKey: "fixture", model: OpenRouterClient.defaultModelID,
+                messages: [.init(role: "user", content: "Question")], requireTools: false, allowTools: true)
+        }
+    }
+
+    @Test("Errors and length limits take precedence over malformed assistant messages", arguments: [
+        (#"{"error":{"code":429},"choices":[{"error":{"code":402},"finish_reason":"stop","message":{}}]}"#, OpenRouterError.rateLimited),
+        (#"{"choices":[{"error":{"code":429,"message":{}},"finish_reason":"length","message":{}}]}"#, .rateLimited),
+        (#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"get_spending_catalogue"}}]}}]}"#, .outputLimit),
+        (#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"get_spending_catalogue"}}]}}]}"#, .malformed),
+        (#"{"choices":[{"finish_reason":"stop","message":{}}]}"#, .malformed),
+        (#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"First"}},{"finish_reason":"stop","message":{"role":"assistant","content":"Second"}}]}"#, .malformed)
+    ])
+    func partialCompletionEnvelope(_ json: String, expected: OpenRouterError) async {
+        let fixture = RouterFixture(reply: .http(200, Data(json.utf8)))
+        defer { fixture.dispose() }
+        await #expect(throws: expected) {
+            try await fixture.client.complete(apiKey: "fixture", model: "example/model",
+                messages: [.init(role: "user", content: "Question")], requireTools: false, allowTools: true)
+        }
+    }
+
+    private func spendingStageFunctions(_ stage: OpenRouterSpendingStage, name: String, arguments: String) async throws -> [String: [String: Any]] {
+        let call = OpenRouterToolCall(id: "decision", function: .init(name: name, arguments: arguments))
+        let expected = OpenRouterMessage(role: "assistant", tool_calls: [call])
+        let fixture = RouterFixture(reply: .http(200, try completion(expected, finish: "tool_calls")))
+        defer { fixture.dispose() }
+        let response = try await fixture.client.complete(apiKey: "fixture", model: "example/model",
+            messages: [.init(role: "user", content: String(repeating: "x", count: 200_000))],
+            requireTools: false, outputTokenLimit: SpendingInvestigationLimits.responseTokens, spendingStage: stage)
+        #expect(response == expected)
+        let payload = try fixture.body(#require(fixture.requests.first))
+        #expect(payload["max_tokens"] as? Int == SpendingInvestigationLimits.responseTokens)
+        #expect(payload["tool_choice"] as? String == "required")
+        #expect(payload["parallel_tool_calls"] == nil && payload["response_format"] == nil)
+        let provider = try #require(payload["provider"] as? [String: Any])
+        #expect(provider["require_parameters"] as? Bool == true && provider["data_collection"] as? String == "deny")
+        let tools = try #require(payload["tools"] as? [[String: Any]])
+        var functions: [String: [String: Any]] = [:]
+        for tool in tools {
+            #expect(tool["type"] as? String == "function")
+            let function = try #require(tool["function"] as? [String: Any])
+            let name = try #require(function["name"] as? String)
+            functions[name] = function
+        }
+        #expect(functions.count == tools.count)
+        return functions
+    }
+
+    private func objectProperties(_ schema: Any?, requiring names: [String]) throws -> [String: [String: Any]] {
+        let schema = try #require(schema as? [String: Any])
+        #expect(schema["type"] as? String == "object" && schema["additionalProperties"] as? Bool == false)
+        let required = try #require(schema["required"] as? [String])
+        #expect(required.sorted() == names.sorted())
+        let properties = try #require(schema["properties"] as? [String: [String: Any]])
+        #expect(Set(properties.keys) == Set(names))
+        return properties
+    }
+
+    @Test("Routing advertises four functions and one to twelve spending scopes")
+    func spendingRouteSchema() async throws {
+        let arguments = #"{"queries":[{"period":"custom","startDate":"2026-01-01","endDate":"2026-12-31","kind":"expense","purpose":"air tickets"}]}"#
+        let functions = try await spendingStageFunctions(.route, name: "calculate_spending", arguments: arguments)
+        #expect(Set(functions.keys) == ["reply_to_general_message", "explore_spending", "clarify_spending_question", "calculate_spending"])
+        let reply = try objectProperties(functions["reply_to_general_message"]?["parameters"], requiring: ["text"])
+        #expect(reply["text"]?["type"] as? String == "string")
+        _ = try objectProperties(functions["explore_spending"]?["parameters"], requiring: [])
+        let clarify = try objectProperties(functions["clarify_spending_question"]?["parameters"], requiring: ["question"])
+        #expect(clarify["question"]?["type"] as? String == "string")
+        let calculation = try objectProperties(functions["calculate_spending"]?["parameters"], requiring: ["queries"])
+        let queries = try #require(calculation["queries"])
+        #expect(queries["type"] as? String == "array")
+        #expect(queries["minItems"] as? Int == 1 && queries["maxItems"] as? Int == 12)
+        let scope = try objectProperties(queries["items"], requiring: ["period", "startDate", "endDate", "kind", "purpose"])
+        #expect(scope.values.allSatisfy { $0["type"] as? String == "string" })
+        #expect(scope["period"]?["enum"] as? [String] == ["thisMonth", "lastMonth", "thisWeek", "last7Days", "last30Days", "yearToDate", "allTime", "custom"])
+        #expect(scope["kind"]?["enum"] as? [String] == ["expense", "income", "all"])
+        let period = try #require(scope["period"]?["description"] as? String)
+        #expect(period.contains("yyyy-01-01") && period.contains("yyyy-12-31"))
+    }
+
+    @Test("Page selection advertises matching IDs and an explicit continuation decision")
+    func spendingSelectionSchema() async throws {
+        let arguments = #"{"ids":[],"readNextPage":true}"#
+        let functions = try await spendingStageFunctions(.selectPage, name: "select_spending_matches", arguments: arguments)
+        #expect(Set(functions.keys) == ["select_spending_matches"])
+        let function = try #require(functions["select_spending_matches"])
+        let properties = try objectProperties(function["parameters"], requiring: ["ids", "readNextPage"])
+        let ids = try #require(properties["ids"])
+        #expect(ids["type"] as? String == "array" && ids["uniqueItems"] as? Bool == true)
+        #expect(ids["minItems"] as? Int == 0 && ids["maxItems"] as? Int == SpendingInvestigationLimits.pageSize)
+        let item = try #require(ids["items"] as? [String: Any])
+        #expect(item["type"] as? String == "string" && item["minLength"] as? Int == 1 && item["maxLength"] as? Int == 128)
+        #expect(properties["readNextPage"]?["type"] as? String == "boolean")
+        let description = try #require(function["description"] as? String)
+        #expect(description.contains("current page") && description.contains("next page"))
+    }
+
+    @Test("Spending stages require one assistant function call from their own allowlist",
+          arguments: [OpenRouterSpendingStage.route, .selectPage],
+          ["plain-stop", "stop-with-call", "no-calls", "two-calls", "other-stage", "legacy", "empty-id", "wrong-type", "wrong-role"])
+    func invalidSpendingStageReply(_ stage: OpenRouterSpendingStage, _ scenario: String) async throws {
+        let route = stage == .route
+        let explore = OpenRouterFunction(name: "explore_spending", arguments: "{}")
+        let select = OpenRouterFunction(name: "select_spending_matches", arguments: #"{"ids":[],"readNextPage":false}"#)
+        let function: OpenRouterFunction
+        switch scenario {
+        case "other-stage": function = route ? select : explore
+        case "legacy": function = .init(name: "get_spending_catalogue", arguments: "{}")
+        default: function = route ? explore : select
+        }
+        var calls = [OpenRouterToolCall(id: scenario == "empty-id" ? "" : "a",
+            type: scenario == "wrong-type" ? "custom" : "function", function: function)]
+        if scenario == "two-calls" { calls.append(.init(id: "b", function: function)) }
+        if scenario == "no-calls" || scenario == "plain-stop" { calls = [] }
+        let message = OpenRouterMessage(role: scenario == "wrong-role" ? "user" : "assistant", content: "Finished", tool_calls: calls)
+        let finish = ["plain-stop", "stop-with-call"].contains(scenario) ? "stop" : "tool_calls"
+        let fixture = RouterFixture(reply: .http(200, try completion(message, finish: finish)))
+        defer { fixture.dispose() }
+        await #expect(throws: OpenRouterError.malformed) {
+            try await fixture.client.complete(apiKey: "fixture", model: "example/model",
+                messages: [.init(role: "user", content: "Question")], requireTools: false, allowTools: true, spendingStage: stage)
+        }
+        #expect(fixture.requests.count == 1)
+    }
+
+    @Test("Spending stages reject incompatible modes and enforce exploratory bounds before transport",
+          arguments: [OpenRouterSpendingStage.route, .selectPage])
+    func spendingStageBounds(_ stage: OpenRouterSpendingStage) async {
+        let fixture = RouterFixture(reply: .http(200, Data()))
+        defer { fixture.dispose() }
+        let messages = [OpenRouterMessage(role: "system", content: "Plan"), .init(role: "user", content: "Question")]
+        let conflicts: [(required: Bool, json: Bool, image: Data?)] = [
+            (true, false, nil), (false, true, nil), (false, true, Data([0xff, 0xd8, 0xff, 0xd9]))
+        ]
+        for mode in conflicts {
+            await #expect(throws: OpenRouterError.malformed) {
+                try await fixture.client.complete(apiKey: "fixture", model: "example/model", messages: messages,
+                    requireTools: mode.required, jsonOnly: mode.json, imageData: mode.image, spendingStage: stage)
+            }
+        }
+        for limit in [0, SpendingInvestigationLimits.responseTokens + 1] {
+            await #expect(throws: OpenRouterError.malformed) {
+                try await fixture.client.complete(apiKey: "fixture", model: "example/model", messages: messages,
+                    requireTools: false, outputTokenLimit: limit, spendingStage: stage)
+            }
+        }
+        await #expect(throws: OpenRouterError.investigationTooLarge) {
+            try await fixture.client.complete(apiKey: "fixture", model: "example/model",
+                messages: [.init(role: "user", content: String(repeating: "x", count: SpendingInvestigationLimits.requestBytes))],
+                requireTools: false, spendingStage: stage)
+        }
+        #expect(fixture.requests.isEmpty)
+    }
+
     @Test("Automatic chat rejects unsupported tool batches and inconsistent finish reasons", arguments: [
         "unknown", "duplicate", "too-many", "empty-tools", "stop-with-tools", "empty-answer"
     ])
@@ -113,7 +315,7 @@ struct OpenRouterClientTests {
         switch scenario {
         case "unknown": calls = [.init(id: "inspect-1", function: .init(name: "delete_transaction", arguments: "{}"))]
         case "duplicate": calls = [call, call]
-        case "too-many": calls = (0..<4).map { .init(id: "inspect-\($0)", function: call.function) }
+        case "too-many": calls = (0...SpendingInvestigationLimits.queryReads).map { .init(id: "inspect-\($0)", function: call.function) }
         case "empty-tools", "empty-answer": calls = []
         default: calls = [call]
         }
@@ -377,10 +579,13 @@ struct OpenRouterClientTests {
                 messages: [.init(role: "user", content: "Hello")], requireTools: true,
                 outputTokenLimit: SpendingInvestigationLimits.responseTokens)
         }
-        await #expect(throws: OpenRouterError.malformed) {
-            try await fixture.client.complete(apiKey: "fixture-key", model: "example/model",
+        do {
+            _ = try await fixture.client.complete(apiKey: "fixture-key", model: "example/model",
                 messages: [.init(role: "user", content: String(repeating: "x", count: SpendingInvestigationLimits.requestBytes))],
                 requireTools: false, allowTools: true)
+            Issue.record("Expected an oversized investigation to stop before the network")
+        } catch {
+            #expect(error.localizedDescription.contains("shorter period"))
         }
         #expect(fixture.requests.count == 1)
     }

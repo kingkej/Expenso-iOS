@@ -140,8 +140,9 @@ final class SpendingChatHistoryStore {
                   conversation.updatedAt.timeIntervalSinceReferenceDate.isFinite,
                   conversation.messages.count <= 1_000,
                   Set(conversation.messages.map(\.id)).count == conversation.messages.count else { throw ArchiveError.invalid }
+            let reportLimit = conversation.provider == .openRouter ? SpendingInvestigationLimits.queryReads : 3
             for message in conversation.messages {
-                guard message.text.utf8.count <= 16_000, message.reports.count <= 3,
+                guard message.text.utf8.count <= SpendingChatMessage.maximumTextBytes, message.reports.count <= reportLimit,
                       Set(message.reports.map(\.id)).count == message.reports.count else { throw ArchiveError.invalid }
             }
         }

@@ -33,7 +33,11 @@ final class SpendingDataStore: Sendable {
         let row: SpendingExplorationTransaction
         let titleFingerprint: String
     }
-    private var explorationScopes: [ExplorationScope: Data] = [:]
+    private struct ExploredPages {
+        let snapshot: Data
+        var returnedOffsets = IndexSet()
+    }
+    private var explorationScopes: [ExplorationScope: ExploredPages] = [:]
 
     init(context: NSManagedObjectContext, baseCurrency: String? = nil, categoryDefaults: UserDefaults = .standard,
          classifications: SpendingClassificationStore? = nil) {
@@ -68,18 +72,17 @@ final class SpendingDataStore: Sendable {
                           offset: Int, limit: Int) throws -> SpendingTransactionPage {
         guard offset >= 0, (1...SpendingInvestigationLimits.pageSize).contains(limit) else { throw SpendingReportError.invalidPage }
         let scope = ExplorationScope(startDate: startDate, endDate: endDate, kind: kind,
-            category: category, search: search, spendingType: spendingType)
+            category: category.isEmpty ? "all" : category, search: search, spendingType: spendingType)
         let (report, matches) = try scopeMatches(scope)
         let fingerprint = try scopeSnapshot(report: report, matches: matches)
-        if let previous = explorationScopes[scope], previous != fingerprint {
+        if let previous = explorationScopes[scope], previous.snapshot != fingerprint {
             resetExploration()
             throw SpendingReportError.stalePage
         }
         guard offset == 0 || explorationScopes[scope] != nil else { throw SpendingReportError.stalePage }
-        explorationScopes[scope] = fingerprint
         let end = min(matches.count, offset > Int.max - limit ? Int.max : offset + limit)
-        let page = offset < matches.count ? Array(matches[offset..<end]) : []
-        let rows = try page.map { transaction in
+        let pageRange = min(offset, end)..<end
+        let rows = try matches[pageRange].map { transaction in
             let token = explorationTokens[transaction.objectID] ?? "tx_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
             let row = try explorationRow(transaction, token: token)
             explorationTokens[transaction.objectID] = token
@@ -87,6 +90,7 @@ final class SpendingDataStore: Sendable {
                 ClassificationInput.fingerprint(title: transaction.title ?? "", category: transaction.tag ?? "", type: transaction.type ?? ""))
             return row
         }
+        explorationScopes[scope, default: ExploredPages(snapshot: fingerprint)].returnedOffsets.insert(integersIn: pageRange)
         return SpendingTransactionPage(currency: report.currency, rangeLabel: report.rangeLabel,
             transactions: rows, offset: offset, nextOffset: end < matches.count ? end : nil,
             totalMatchingCount: matches.count, excludedUnknownTypeCount: report.excludedUnknownTypeCount,
@@ -95,14 +99,33 @@ final class SpendingDataStore: Sendable {
     }
 
     func reportSelected(ids: [String]) throws -> SpendingReport {
+        try reportSelected(ids: ids, in: nil)
+    }
+
+    /// Totals selected tokens after all matching transactions for this period and kind have been returned.
+    func reportSelected(ids: [String], startDate: String, endDate: String, kind: String) throws -> SpendingReport {
+        let scope = ExplorationScope(startDate: startDate, endDate: endDate, kind: kind,
+            category: "all", search: "", spendingType: "")
+        return try reportSelected(ids: ids, in: scope)
+    }
+
+    private func reportSelected(ids: [String], in requestedScope: ExplorationScope?) throws -> SpendingReport {
         guard context.concurrencyType == .mainQueueConcurrencyType else { throw SpendingReportError.unsupportedContext }
-        guard !ids.isEmpty, ids.count <= SpendingInvestigationLimits.selectedTransactions, Set(ids).count == ids.count else { throw SpendingReportError.invalidSelection }
+        guard !explorationScopes.isEmpty, ids.count <= SpendingInvestigationLimits.selectedTransactions,
+              Set(ids).count == ids.count else { throw SpendingReportError.invalidSelection }
         // Include unselected rows: mutations can invalidate a complete semantic search.
-        for (scope, previous) in explorationScopes {
+        let scopes = requestedScope.map { [$0] } ?? Array(explorationScopes.keys)
+        var fullScopeReport: SpendingReport?
+        for scope in scopes {
+            guard let explored = explorationScopes[scope] else { throw SpendingReportError.invalidSelection }
             let (report, matches) = try scopeMatches(scope)
-            guard try scopeSnapshot(report: report, matches: matches) == previous else {
+            guard try scopeSnapshot(report: report, matches: matches) == explored.snapshot else {
                 resetExploration()
                 throw SpendingReportError.staleSelection
+            }
+            if requestedScope != nil {
+                guard explored.returnedOffsets.count == matches.count else { throw SpendingReportError.invalidSelection }
+                fullScopeReport = report
             }
         }
         var uris = Set<String>()
@@ -117,7 +140,14 @@ final class SpendingDataStore: Sendable {
             }
             uris.insert(transaction.objectID.uriRepresentation().absoluteString)
         }
-        var report = try makeReport(startDate: "", endDate: "", kind: "all", category: "all", search: "", selectedURIs: uris)
+        var report = try makeReport(startDate: fullScopeReport?.startDate ?? "", endDate: fullScopeReport?.endDate ?? "",
+            kind: fullScopeReport?.kind ?? "all", category: "all", search: "", selectedURIs: uris,
+            fullScopeReport: fullScopeReport)
+        if fullScopeReport != nil {
+            // Every selected token must survive the requested date and kind filters.
+            guard report.matchingCount == ids.count else { throw SpendingReportError.invalidSelection }
+            report.dataUsageNotice += " Candidate counts and counts of skipped or excluded transactions cover the full explored period."
+        }
         report.selectionCount = ids.count
         report.dataUsageNotice += " This report totals only the explicitly selected, previously explored transaction tokens, not every transaction in the period."
         return report
@@ -181,7 +211,8 @@ final class SpendingDataStore: Sendable {
 
     private func makeReport(startDate: String, endDate: String, kind: String,
                 category: String, search: String, spendingType: String = "",
-                selectedURIs: Set<String>? = nil, collect: ((ExpenseCD) -> Void)? = nil) throws -> SpendingReport {
+                selectedURIs: Set<String>? = nil, fullScopeReport: SpendingReport? = nil,
+                collect: ((ExpenseCD) -> Void)? = nil) throws -> SpendingReport {
         guard context.concurrencyType == .mainQueueConcurrencyType else {
             throw SpendingReportError.unsupportedContext
         }
@@ -341,11 +372,11 @@ final class SpendingDataStore: Sendable {
             category: category.isEmpty ? "all" : category,
             titleSearch: search, titleSearchTerms: titleSearch.terms,
             currency: displayCurrency,
-            candidateCount: candidateCount, matchingCount: incomeCount + expenseCount,
+            candidateCount: fullScopeReport?.candidateCount ?? candidateCount, matchingCount: incomeCount + expenseCount,
             incomeCount: incomeCount, expenseCount: expenseCount,
-            skippedOtherKindCount: skippedOtherKindCount,
-            excludedUnknownTypeCount: excludedUnknownTypeCount,
-            excludedInvalidAmountCount: excludedInvalidAmountCount,
+            skippedOtherKindCount: fullScopeReport?.skippedOtherKindCount ?? skippedOtherKindCount,
+            excludedUnknownTypeCount: fullScopeReport?.excludedUnknownTypeCount ?? excludedUnknownTypeCount,
+            excludedInvalidAmountCount: fullScopeReport?.excludedInvalidAmountCount ?? excludedInvalidAmountCount,
             totalIncome: Self.string(income), totalExpense: Self.string(expense),
             netBalance: Self.string(try Self.add(income, -expense)),
             categories: summaries, topTransactions: topTransactions
@@ -557,7 +588,7 @@ enum SpendingReportError: LocalizedError {
         case .searchTooLong: return "Title search must be at most 100 characters and 400 UTF-8 bytes."
         case .amountOverflow: return "The amounts cannot be totaled accurately within decimal precision."
         case .invalidPage: return "Use a nonnegative offset and a page size between 1 and \(SpendingInvestigationLimits.pageSize)."
-        case .invalidSelection: return "Select 1–\(SpendingInvestigationLimits.selectedTransactions) distinct transaction tokens returned by exploration in this turn."
+        case .invalidSelection: return "Inspect the requested period, then select up to \(SpendingInvestigationLimits.selectedTransactions) distinct transaction tokens from this turn."
         case .staleSelection: return "A selected transaction is unknown, changed, or deleted. Explore the records again before totaling them."
         case .stalePage: return "The ledger changed or this paging scope has not been started. Restart exploration at offset zero; do not combine earlier pages or tokens."
         }

@@ -10,6 +10,7 @@ struct SpendingEvidence: Codable, Identifiable {
 }
 
 struct SpendingChatMessage: Codable, Identifiable {
+    static let maximumTextBytes = 16_000
     enum Role: String, Codable, Equatable { case user, assistant, clarification, notice }
     let id: UUID
     let role: Role
@@ -120,7 +121,12 @@ final class SpendingQueryCollector {
     private var baseCurrency = CurrencySettings.base
     private var pendingPages: [String: String] = [:]
     private var pageCoverage: [String: IndexSet] = [:]
+    private var inspectedIDs = Set<String>()
 
+    private var remainingPageRequest: String? {
+        guard !pendingPages.isEmpty else { return nil }
+        return "Finish the transaction pages you started before computing a complete semantic total. Continue these scopes using list_spending_transactions: " + pendingPages.values.sorted().joined(separator: " ")
+    }
 
     init(store: SpendingDataStore) { self.store = store }
 
@@ -132,6 +138,7 @@ final class SpendingQueryCollector {
         attempts = 0
         pendingPages = [:]
         pageCoverage = [:]
+        inspectedIDs = []
         isActive = true
         store.resetExploration()
     }
@@ -158,6 +165,45 @@ final class SpendingQueryCollector {
             reports.append(SpendingEvidence(report: report))
             return output
         } catch { return failedRead(error) }
+    }
+
+    func calculate(_ query: SpendingCalculation,
+                   select: (SpendingTransactionPage, [String: String]) async throws -> SpendingPageSelection) async throws -> SpendingReport {
+        let dates = try Self.dates(for: query.arguments)
+        @MainActor func checkRead() throws {
+            try Task.checkCancellation()
+            guard reserveRead() == nil else { throw SpendingCalculationError.limit }
+        }
+        do {
+            let report: SpendingReport
+            if query.purpose.isEmpty {
+                try checkRead()
+                report = try store.report(startDate: dates.start, endDate: dates.end, kind: query.kind, category: "all", search: "")
+            } else {
+                store.resetExploration()
+                let categoryNames = try Dictionary(uniqueKeysWithValues: store.catalogue().categories.map { ($0.id, $0.name) })
+                var ids: [String] = []
+                var nextOffset: Int? = 0
+                while let offset = nextOffset {
+                    try checkRead()
+                    let page = try store.listTransactions(startDate: dates.start, endDate: dates.end, kind: query.kind,
+                        category: "all", search: "", offset: offset, limit: SpendingInvestigationLimits.pageSize)
+                    if !page.transactions.isEmpty {
+                        let selection = try await select(page, categoryNames)
+                        ids.append(contentsOf: selection.ids)
+                        guard ids.count <= SpendingInvestigationLimits.selectedTransactions else { throw SpendingCalculationError.limit }
+                    }
+                    nextOffset = page.nextOffset
+                }
+                try checkRead()
+                report = try store.reportSelected(ids: ids, startDate: dates.start, endDate: dates.end, kind: query.kind)
+            }
+            reports.append(SpendingEvidence(report: report))
+            return report
+        } catch {
+            if error is MoneyError || error is ExchangeRateError { _ = failedRead(error) }
+            throw error
+        }
     }
 
     func catalogueContext() -> String {
@@ -242,6 +288,7 @@ final class SpendingQueryCollector {
                 rows.removeLast()
                 output = try encodedContext()
             }
+            if rows.count == count { inspectedIDs.formUnion(rows.map(\.id)) }
             return output
         } catch {
             // A preview failure must not fabricate partial rows or block ordinary conversation.
@@ -269,11 +316,12 @@ final class SpendingQueryCollector {
                 "spendingType": arguments.spendingType]
             let key = try Self.encoded(scope)
             var coverage = pageCoverage[key] ?? IndexSet()
+            inspectedIDs.formUnion(page.transactions.map(\.id))
             if !page.transactions.isEmpty {
                 coverage.insert(integersIn: offset..<(offset + page.transactions.count))
             }
             pageCoverage[key] = coverage
-            if !coverage.contains(integersIn: 0..<page.totalMatchingCount) {
+            if page.totalMatchingCount > 0 && !coverage.contains(integersIn: 0..<page.totalMatchingCount) {
                 var next = 0
                 while coverage.contains(next) { next += 1 }
                 struct Continuation: Encodable {
@@ -293,6 +341,7 @@ final class SpendingQueryCollector {
             if case SpendingReportError.stalePage = error {
                 pageCoverage = [:]
                 pendingPages = [:]
+                inspectedIDs = []
             }
             return failedRead(error)
         }
@@ -300,8 +349,11 @@ final class SpendingQueryCollector {
 
     func selected(_ ids: [String]) -> String {
         if let error = reserveRead() { return error }
-        guard pendingPages.isEmpty else {
-            return (try? Self.encoded(["error": "Finish the transaction pages you started before computing a complete semantic total. Continue these scopes using list_spending_transactions: " + pendingPages.values.sorted().joined(separator: " ")])) ?? "{}"
+        if let remainingPageRequest {
+            return (try? Self.encoded(["error": remainingPageRequest])) ?? "{}"
+        }
+        guard ids.isEmpty ? !pageCoverage.isEmpty : ids.allSatisfy(inspectedIDs.contains) else {
+            return #"{"error":"Use list_spending_transactions to inspect the requested period before totaling this selection."}"#
         }
         do {
             let report = try store.reportSelected(ids: ids)
@@ -312,6 +364,7 @@ final class SpendingQueryCollector {
             if case SpendingReportError.staleSelection = error {
                 pageCoverage = [:]
                 pendingPages = [:]
+                inspectedIDs = []
             }
             return failedRead(error)
         }
@@ -402,15 +455,15 @@ final class OpenRouterSpendingChatModel {
     private var collector: SpendingQueryCollector?
     @ObservationIgnored private var store: SpendingDataStore?
     @ObservationIgnored private let settings: OpenRouterSettings
-    @ObservationIgnored private let complete: (String, String, [OpenRouterMessage], Bool) async throws -> OpenRouterMessage
+    @ObservationIgnored private let complete: (String, String, [OpenRouterMessage], OpenRouterSpendingStage?) async throws -> OpenRouterMessage
     @ObservationIgnored private(set) var generationTask: Task<Void, Never>?
     @ObservationIgnored private var requestID: UUID?
     @ObservationIgnored private var history: [OpenRouterMessage] = []
 
     init(settings: OpenRouterSettings? = nil, store: SpendingDataStore? = nil,
-         complete: @escaping (String, String, [OpenRouterMessage], Bool) async throws -> OpenRouterMessage = { key, model, messages, tools in
-             try await OpenRouterClient.shared.complete(apiKey: key, model: model, messages: messages, requireTools: false, allowTools: tools,
-                 outputTokenLimit: SpendingInvestigationLimits.responseTokens)
+         complete: @escaping (String, String, [OpenRouterMessage], OpenRouterSpendingStage?) async throws -> OpenRouterMessage = { key, model, messages, stage in
+             try await OpenRouterClient.shared.complete(apiKey: key, model: model, messages: messages, requireTools: false, allowTools: stage == nil,
+                 outputTokenLimit: SpendingInvestigationLimits.responseTokens, spendingStage: stage)
          }) {
         self.settings = settings ?? .shared
         self.store = store
@@ -465,14 +518,75 @@ final class OpenRouterSpendingChatModel {
               previousHistory.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) > 32_000 {
             previousHistory.removeFirst(2)
         }
-        let instruction = Self.instructions
-            + "\nToday: \(Self.dateString(Date())); time zone: \(TimeZone.current.identifier)."
+        let dateContext = "Today: \(Self.dateString(Date())); time zone: \(TimeZone.current.identifier)."
+        let instruction = Self.instructions + "\n" + dateContext
         var request = [OpenRouterMessage(role: "system", content: instruction)] + previousHistory + [userMessage]
         generationTask = Task { [weak self] in
             guard let self else { return }
             defer { self.finishTurn(id: id) }
             do {
                 try ensureCurrent(id: id, revision: settingsRevision)
+                let routingMessages = [OpenRouterMessage(role: "system", content: SpendingChatRoute.instructions + "\n" + dateContext)]
+                    + previousHistory + [userMessage]
+                // Routing sees only the question and recent conversation text.
+                var remainingRequests = SpendingInvestigationLimits.modelRounds
+                @MainActor func structured<T>(_ stage: OpenRouterSpendingStage, messages: [OpenRouterMessage],
+                                              decode: (OpenRouterMessage) throws -> T) async throws -> T {
+                    var request = messages
+                    for attempt in 0..<2 {
+                        try ensureCurrent(id: id, revision: settingsRevision)
+                        guard remainingRequests > 0 else { throw SpendingCalculationError.limit }
+                        remainingRequests -= 1
+                        do {
+                            let reply = try await complete(key, selectedModel, request, stage)
+                            try ensureCurrent(id: id, revision: settingsRevision)
+                            return try decode(reply)
+                        } catch {
+                            let retryable = (error as? OpenRouterError) == .malformed || (error as? SpendingCalculationError) == .invalid
+                            guard retryable else { throw error }
+                            guard attempt == 0 else { throw SpendingCalculationError.invalid }
+                            request[0] = .init(role: "system", content: (messages[0].content ?? "")
+                                + "\nUse one of the supplied functions and complete its required arguments. Use only evidence supplied for this request.")
+                        }
+                    }
+                    throw SpendingCalculationError.invalid
+                }
+
+                @MainActor func finish(_ role: SpendingChatMessage.Role, _ text: String) {
+                    self.messages.append(SpendingChatMessage(role: role, text: text, reports: collector.reports))
+                    self.history = Array((previousHistory + [userMessage, OpenRouterMessage(role: "assistant", content: text)]).suffix(12))
+                }
+
+                let route = try await structured(.route, messages: routingMessages, decode: SpendingChatRoute.decode)
+                try ensureCurrent(id: id, revision: settingsRevision)
+                switch route {
+                case .general(let text):
+                    finish(.assistant, text)
+                    return
+                case .clarify(let question):
+                    finish(.clarification, question)
+                    return
+                case .calculate(let queries):
+                    var answers: [String] = []
+                    for query in queries {
+                        try ensureCurrent(id: id, revision: settingsRevision)
+                        let report = try await collector.calculate(query) { page, categoryNames in
+                            let input = try query.selectionMessages(for: page, categoryNames: categoryNames, question: question)
+                            return try await structured(.selectPage, messages: input) { reply in
+                                try SpendingPageSelection.decode(reply, for: page)
+                            }
+                        }
+                        try ensureCurrent(id: id, revision: settingsRevision)
+                        answers.append(query.answer(from: report, question: question))
+                    }
+                    let answer = answers.joined(separator: "\n\n")
+                    finish(.assistant, answer.utf8.count <= SpendingChatMessage.maximumTextBytes ? answer
+                           : "See the supporting figures below for the calculated counts and totals.")
+                    return
+                case .explore:
+                    break
+                }
+
                 request[0] = OpenRouterMessage(role: "system", content: instruction
                     + "\nRecent transaction context: \(collector.recentContext())")
                 var usedCallIDs = Set<String>()
@@ -480,16 +594,15 @@ final class OpenRouterSpendingChatModel {
                     try ensureCurrent(id: id, revision: settingsRevision)
                     // Automatic tool choice stays enabled throughout the conversation.
                     // The model may investigate again or finish with a natural answer.
-                    let reply = try await complete(key, selectedModel, request, true)
+                    let reply = try await complete(key, selectedModel, request, nil)
                     try ensureCurrent(id: id, revision: settingsRevision)
                     if reply.tool_calls?.isEmpty != false {
                         guard reply.role == "assistant",
                               let response = reply.content?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !response.isEmpty, response.utf8.count <= 16_000 else {
+                              !response.isEmpty, response.utf8.count <= SpendingChatMessage.maximumTextBytes else {
                             throw OpenRouterSpendingPlan.Failure.invalid
                         }
-                        messages.append(SpendingChatMessage(role: .assistant, text: response, reports: collector.reports))
-                        history = Array((previousHistory + [userMessage, OpenRouterMessage(role: "assistant", content: response)]).suffix(12))
+                        finish(.assistant, response)
                         return
                     }
                     let actions = try OpenRouterSpendingPlan.decode(reply)
@@ -500,8 +613,7 @@ final class OpenRouterSpendingChatModel {
                     if case .clarify(let question) = actions {
                         _ = collector.clarify(question)
                         guard let clarification = collector.clarification else { throw OpenRouterSpendingPlan.Failure.invalid }
-                        messages.append(SpendingChatMessage(role: .clarification, text: clarification, reports: collector.reports))
-                        history = Array((previousHistory + [userMessage, OpenRouterMessage(role: "assistant", content: clarification)]).suffix(12))
+                        finish(.clarification, clarification)
                         return
                     }
                     request.append(reply)
@@ -523,7 +635,7 @@ final class OpenRouterSpendingChatModel {
                             if let report = try? JSONSerialization.jsonObject(with: Data(full.utf8)) as? [String: Any],
                                report["error"] == nil {
                                 let keys = Set(["currency", "startDate", "endDate", "rangeLabel", "timeZone",
-                                    "kind", "matchingCount", "totalIncome", "totalExpense", "netBalance",
+                                    "kind", "matchingCount", "expenseCount", "incomeCount", "totalIncome", "totalExpense", "netBalance",
                                     "excludedUnknownTypeCount", "excludedInvalidAmountCount", "estimatedConversionCount", "dataUsageNotice"])
                                 result = String(decoding: try JSONSerialization.data(withJSONObject:
                                     report.filter { keys.contains($0.key) }, options: [.sortedKeys]), as: UTF8.self)
@@ -547,6 +659,9 @@ final class OpenRouterSpendingChatModel {
                 guard requestID == id else { return }
                 let text: String
                 if Task.isCancelled || error is CancellationError { text = "Stopped. No answer was saved." }
+                else if let failure = collector.queryFailure { text = failure }
+                else if let safe = error as? SpendingReportError { text = safe.localizedDescription }
+                else if let safe = error as? SpendingCalculationError { text = safe.localizedDescription }
                 else if let safe = error as? OpenRouterError { text = safe.localizedDescription }
                 else { text = "The model couldn't finish this conversation. Please try again. No transactions were changed." }
                 messages.append(SpendingChatMessage(role: .notice, text: text, reports: []))
@@ -641,8 +756,10 @@ final class OpenRouterSpendingChatModel {
     relevant rows, not just examples. If complete=true, you already have every eligible record in
     that date range: select the relevant IDs directly, without replacing them with a smaller page.
     If the requested range is not covered, browse pages until nextOffset is absent.
-    Use query_selected_transactions to total ALL selected matching IDs exactly; do not calculate
-    or invent amounts yourself. query_spending is for overall period totals, not purpose subsets.
+    Use query_selected_transactions to count and total ALL selected matching IDs exactly. If none
+    match, inspect the requested period to the end and submit an empty array. query_spending is
+    for overall period totals, not purpose subsets. Use fresh reports for follow-ups. When
+    explaining individual purchases and rankings, keep the titles, dates and amounts together.
     Last month means the trailing calendar month ending today unless the previous calendar month
     is explicitly requested. Use custom dates for this, and state the dates used in your answer.
     Investigate routine questions yourself without asking permission to read or count records.
@@ -1037,7 +1154,7 @@ enum OpenRouterSpendingPlan {
     case clarify(String)
 
     static func decode(_ message: OpenRouterMessage) throws -> Self {
-        guard message.role == "assistant", let calls = message.tool_calls, (1...3).contains(calls.count),
+        guard message.role == "assistant", let calls = message.tool_calls, (1...SpendingInvestigationLimits.queryReads).contains(calls.count),
               Set(calls.map(\.id)).count == calls.count else { throw Failure.invalid }
         var queries: [QueryCall] = []
         var actions: [ActionCall] = []
@@ -1079,7 +1196,7 @@ enum OpenRouterSpendingPlan {
             case "query_selected_transactions":
                 struct Selection: Decodable { let ids: [String] }
                 let ids = try JSONDecoder().decode(Selection.self, from: data).ids
-                guard (1...SpendingInvestigationLimits.selectedTransactions).contains(ids.count), Set(ids).count == ids.count,
+                guard ids.count <= SpendingInvestigationLimits.selectedTransactions, Set(ids).count == ids.count,
                       ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 }) else { throw Failure.invalid }
                 actions.append(ActionCall(id: call.id, action: .selected(ids)))
             default: throw Failure.invalid

@@ -61,6 +61,7 @@
         E26010040000000000000005 /* ExchangeRateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26010040000000000000015 /* ExchangeRateService.swift */; };
         E26010040000000000000001 /* SpendingChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26010040000000000000011 /* SpendingChatView.swift */; };
         E26010040000000000000002 /* SpendingChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26010040000000000000012 /* SpendingChatModel.swift */; };
+        E26012060000000000000001 /* SpendingCalculation.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26012060000000000000002 /* SpendingCalculation.swift */; };
         E26010040000000000000003 /* SpendingDataStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26010040000000000000013 /* SpendingDataStore.swift */; };
 		736C720A25CFD89900720DEA /* empty-face.json in Resources */ = {isa = PBXBuildFile; fileRef = 736C720925CFD89900720DEA /* empty-face.json */; };
 		738B1C1825C65DFE0067407B /* ExpensoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 738B1C1725C65DFE0067407B /* ExpensoApp.swift */; };
@@ -195,6 +196,7 @@
         E26010040000000000000016 /* ExpensoV2.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = ExpensoV2.xcdatamodel; sourceTree = "<group>"; };
         E26010040000000000000011 /* SpendingChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpendingChatView.swift; sourceTree = "<group>"; };
         E26010040000000000000012 /* SpendingChatModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpendingChatModel.swift; sourceTree = "<group>"; };
+        E26012060000000000000002 /* SpendingCalculation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpendingCalculation.swift; sourceTree = "<group>"; };
         E26010040000000000000013 /* SpendingDataStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpendingDataStore.swift; sourceTree = "<group>"; };
 		736C720925CFD89900720DEA /* empty-face.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = "empty-face.json"; sourceTree = "<group>"; };
 		738B1C1425C65DFE0067407B /* Expenso.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Expenso.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -279,6 +281,7 @@
             children = (
                 E26010040000000000000011 /* SpendingChatView.swift */,
                 E26010040000000000000012 /* SpendingChatModel.swift */,
+                E26012060000000000000002 /* SpendingCalculation.swift */,
                 F26010050000000000001212 /* SpendingChatHistoryView.swift */,
             );
             path = SpendingChat;
@@ -688,6 +691,7 @@
                 B26010040000000000000405 /* TransactionHistoryView.swift in Sources */,
                 B26010040000000000000406 /* TransactionHistoryFilter.swift in Sources */,
                 E26010040000000000000002 /* SpendingChatModel.swift in Sources */,
+                E26012060000000000000001 /* SpendingCalculation.swift in Sources */,
                 F26010050000000000001103 /* AISettingsView.swift in Sources */,
                 F26010050000000000001201 /* SpendingChatHistory.swift in Sources */,
                 F26010050000000000001301 /* SpendingClassification.swift in Sources */,
